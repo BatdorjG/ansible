@@ -1,0 +1,27 @@
+nginx_port: 8080
+chirp_a_port: 8081
+chirp_b_port: 8082
+mission_control_port: 9090
+
+postgres_host: 127.0.0.1
+postgres_port: 5432
+postgres_db: chirp
+postgres_user: chirp
+
+stable_slot: chirp-a
+initial_stable_slot: chirp-a
+initial_stable_build: v1
+initial_stable_app_mode: v1
+
+canary_weight: 10
+stable_weight: 90
+promotion_weight: 100
+k6_vus: 50
+k6_warmup: 5s
+k6_duration: 15s
+k6_rampdown: 2s
+k6_min_requests: 1000
+
+db_max_connections: 100
+app_max_open_conns: 25
+app_max_idle_conns: 10
