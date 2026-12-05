@@ -11,18 +11,18 @@
 - [x] Create Ansible Vault secrets for `DB_PASSWORD` and `DASHBOARD_TOKEN`
 
 ## Phase 1 — PostgreSQL, Schema & Idempotent Seeding
-- [ ] Create `docker-compose.yml` (Postgres `:5432`, healthcheck, `max_connections >= 100`, volume)
-- [ ] Create `app/schema.sql` (`users`, `tweets`, baseline indexes)
-- [ ] Write staging table + idempotent `\copy` import SQL (`docker compose exec -T`)
-- [ ] Verify double-import produces identical counts and zero duplicates
+- [x] Create `docker-compose.yml` (Postgres `:5432`, healthcheck, `max_connections >= 100`, volume)
+- [x] Create `app/schema.sql` (`users`, `tweets`, baseline indexes)
+- [x] Write staging table + idempotent `\copy` import SQL (`docker compose exec -T`)
+- [x] Verify double-import produces identical counts and zero duplicates
 
 ## Phase 2 — Chirp Go Backend (`app/`)
-- [ ] Initialize `app/go.mod` and implement `config.go`, `database.go` (explicit pool limits, context-aware)
-- [ ] Implement `repository.go` with `v1` (JOIN), `v2_buggy` (N+1 + `BUGGY_PER_QUERY_DELAY`), and `v2_fast` (code-only optimization)
-- [ ] Implement `middleware.go` (`X-App-Version`, `X-Deploy-Slot`, structured logging without secrets)
-- [ ] Implement `handlers.go` (`/health`, `/api/timeline`, `/api/search`, `POST /api/tweets` with `usr_<uuidv7>`)
-- [ ] Implement `main.go` (`net/http` timeouts + `SIGTERM` graceful shutdown)
-- [ ] Write & pass unit/integration tests (`go test ./...`)
+- [x] Initialize `app/go.mod` and implement `config.go`, `database.go` (explicit pool limits, context-aware)
+- [x] Implement `repository.go` with `v1` (JOIN), `v2_buggy` (N+1 + `BUGGY_PER_QUERY_DELAY`), and `v2_fast` (code-only optimization)
+- [x] Implement `middleware.go` (`X-App-Version`, `X-Deploy-Slot`, structured logging without secrets)
+- [x] Implement `handlers.go` (`/health`, `/api/timeline`, `/api/search`, `POST /api/tweets` with `usr_<uuidv7>`)
+- [x] Implement `main.go` (`net/http` timeouts + `SIGTERM` graceful shutdown)
+- [x] Write & pass unit/integration tests (`go test ./...`)
 
 ## Phase 3 — Nginx Slot-Based Routing (Prototype)
 - [ ] Configure slot upstreams (`chirp_a` `:8081`, `chirp_b` `:8082`) without ever using `weight=0`

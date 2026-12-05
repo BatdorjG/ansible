@@ -1,240 +1,126 @@
 #!/usr/bin/env python3
 """
-Extract a deterministic seed dataset from Hugging Face.
-
-Source:
-    SinclairSchneider/tweets_sample_2026
-
-Output:
-    data/seed_tweets.csv
-
-Date range:
-    2026-05-01 <= date < 2026-07-01
-
-Sampling:
-    Keep the 100,000 rows with the smallest SHA-256
-    hashes of their tweet IDs.
+Fast deterministic seed extraction using DuckDB.
+Supports local Parquet shards (--local-dir) or remote hf:// paths.
 """
 
 import argparse
-import csv
-import hashlib
-import heapq
 import os
-from datetime import UTC, datetime
 from pathlib import Path
 
-from datasets import load_dataset  # type: ignore[import-untyped]
+import duckdb
 
 DATASET_ID = "SinclairSchneider/tweets_sample_2026"
-
-START_DATE = datetime(2026, 5, 1, tzinfo=UTC)
-END_DATE = datetime(2026, 7, 1, tzinfo=UTC)
-
-COLUMNS = [
-    "id",
-    "username",
-    "name",
-    "text",
-    "date",
-    "likes",
-    "retweets",
-    "comments",
-]
+START_DATE = "2026-05-01"
+END_DATE = "2026-07-01"
 
 
-def parse_date(value):
-    """Parse source timestamp and normalize it to UTC."""
-    if not value:
-        return None
+def extract(output: Path, limit: int, revision: str, local_dir: Path | None) -> None:
+    if local_dir is not None:
+        parquet_glob = (local_dir / "*.parquet").as_posix()
+    else:
+        parquet_glob = f"hf://datasets/{DATASET_ID}@{revision}/data/*.parquet"
 
-    try:
-        date = datetime.fromisoformat(str(value).strip())
-
-        if date.tzinfo is None:
-            date = date.replace(tzinfo=UTC)
-
-        return date.astimezone(UTC)
-
-    except ValueError, TypeError:
-        return None
-
-
-def safe_count(value):
-    """Convert an engagement count to a non-negative integer."""
-    try:
-        return max(0, int(value or 0))
-    except ValueError, TypeError:
-        return 0
-
-
-def normalize_row(row):
-    """Map source fields into the target CSV schema."""
-
-    tweet_id = row.get("id")
-    username = row.get("username")
-    text = row.get("text")
-    name = row.get("name")
-
-    if tweet_id is None or username is None or text is None:
-        return None
-
-    tweet_id = str(tweet_id)
-    username = str(username).strip()
-    text = str(text)
-
-    if not tweet_id or not username or not text.strip():
-        return None
-
-    date = parse_date(row.get("date"))
-
-    if date is None or not START_DATE <= date < END_DATE:
-        return None
-
-    return {
-        "id": tweet_id,
-        "username": username,
-        "name": str(name or "").strip(),
-        "text": text,
-        "date": date.isoformat(),
-        # Source column "quotes" actually contains likes.
-        "likes": safe_count(row.get("quotes")),
-        "retweets": safe_count(row.get("retweets")),
-        "comments": safe_count(row.get("comments")),
-    }
-
-
-def extract(output: Path, limit: int, revision: str):
-    print(f"Dataset: {DATASET_ID}")
-    print(f"Revision: {revision}")
-    print(f"Date range: {START_DATE} -> {END_DATE}")
-    print(f"Maximum rows: {limit}")
-
-    dataset = load_dataset(
-        DATASET_ID,
-        split="train",
-        streaming=True,
-        revision=revision,
-    )
-
-    # Keep only the limit smallest hashes.
-    # Heap root represents the largest selected hash.
-    heap: list[tuple[int, str]] = []
-    selected = {}
-
-    scanned = 0
-    matched = 0
-
-    for source_row in dataset:
-        scanned += 1
-
-        row = normalize_row(source_row)
-
-        if row is None:
-            continue
-
-        matched += 1
-
-        tweet_id = row["id"]
-
-        # Dataset documentation states IDs are unique.
-        if tweet_id in selected:
-            continue
-
-        digest = int.from_bytes(
-            hashlib.sha256(tweet_id.encode("utf-8")).digest(),
-            byteorder="big",
-        )
-
-        entry = (-digest, tweet_id)
-
-        if len(heap) < limit:
-            heapq.heappush(heap, entry)
-            selected[tweet_id] = (digest, row)
-
-        elif digest < -heap[0][0]:
-            _, removed_id = heapq.heapreplace(heap, entry)
-
-            del selected[removed_id]
-            selected[tweet_id] = (digest, row)
-
-        if scanned % 1_000_000 == 0:
-            print(
-                f"Scanned: {scanned:,} | "
-                f"Matched: {matched:,} | "
-                f"Selected: {len(selected):,}"
-            )
-
-    # Sort by hash to produce deterministic output.
-    ordered_rows = sorted(
-        selected.values(),
-        key=lambda item: (item[0], item[1]["id"]),
-    )
+    oversample_limit = max(limit + 5_000, int(limit * 1.05))
 
     output.parent.mkdir(parents=True, exist_ok=True)
-
     temporary = output.with_suffix(output.suffix + ".tmp")
 
-    try:
-        with temporary.open(
-            "w",
-            encoding="utf-8",
-            newline="",
-        ) as file:
-            writer = csv.DictWriter(
-                file,
-                fieldnames=COLUMNS,
-                quoting=csv.QUOTE_MINIMAL,
-                lineterminator="\n",
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC';")
+    con.execute("SET enable_progress_bar = true;")
+    con.execute("SET progress_bar_time = 0;")
+
+    if local_dir is None:
+        con.execute("""
+            CREATE SECRET IF NOT EXISTS hf_token (
+                TYPE huggingface,
+                PROVIDER credential_chain
+            );
+        """)
+
+    print(f"Extracting {limit:,} rows from {parquet_glob} ...")
+
+    copy_query = f"""
+        COPY (
+            WITH top_candidates AS (
+                SELECT
+                    CAST(id AS VARCHAR) AS id,
+                    trim(CAST(username AS VARCHAR)) AS username,
+                    trim(coalesce(CAST(name AS VARCHAR), '')) AS name,
+                    CAST(text AS VARCHAR) AS text,
+                    strftime(
+                        try_cast(date AS TIMESTAMPTZ),
+                        '%Y-%m-%dT%H:%M:%S+00:00'
+                    ) AS date,
+                    greatest(0, coalesce(try_cast(quotes AS BIGINT), 0)) AS likes,
+                    greatest(0, coalesce(try_cast(retweets AS BIGINT), 0)) AS retweets,
+                    greatest(0, coalesce(try_cast(comments AS BIGINT), 0)) AS comments,
+                    sha256(CAST(id AS VARCHAR)) AS id_hash
+                FROM read_parquet('{parquet_glob}')
+                WHERE id IS NOT NULL
+                  AND CAST(id AS VARCHAR) <> ''
+                  AND username IS NOT NULL
+                  AND trim(CAST(username AS VARCHAR)) <> ''
+                  AND text IS NOT NULL
+                  AND trim(CAST(text AS VARCHAR)) <> ''
+                  AND date >= '{START_DATE}'
+                  AND date <  '{END_DATE}'
+                ORDER BY id_hash ASC, id ASC
+                LIMIT {int(oversample_limit)}
+            ),
+            deduped AS (
+                SELECT *
+                FROM top_candidates
+                QUALIFY row_number() OVER (PARTITION BY id ORDER BY date ASC) = 1
             )
+            SELECT
+                id,
+                username,
+                name,
+                text,
+                date,
+                likes,
+                retweets,
+                comments
+            FROM deduped
+            ORDER BY id_hash ASC, id ASC
+            LIMIT {int(limit)}
+        ) TO '{temporary.as_posix()}' (FORMAT CSV, HEADER true, DELIMITER ',');
+    """
 
-            writer.writeheader()
-
-            for _, row in ordered_rows:
-                writer.writerow(row)
-
+    try:
+        con.execute(copy_query)
         os.replace(temporary, output)
-
     finally:
         if temporary.exists():
             temporary.unlink()
 
-    print("\nExtraction completed.")
-    print(f"Scanned: {scanned:,}")
-    print(f"Matched: {matched:,}")
-    print(f"Exported: {len(ordered_rows):,}")
-    print(f"Output: {output}")
+    exported = con.execute(
+        f"SELECT count(*) FROM read_csv('{output.as_posix()}', header=true)"
+    ).fetchall()[0][0]
+    print(f"\nExported {exported:,} rows to {output}")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Extract reproducible Twitter seed data."
+        description="Extract reproducible Twitter seed data via DuckDB."
     )
-
+    parser.add_argument("--output", type=Path, default=Path("data/seed_tweets.csv"))
+    parser.add_argument("--limit", type=int, default=100_000)
+    parser.add_argument("--revision", default="main")
     parser.add_argument(
-        "--output",
+        "--local-dir",
         type=Path,
-        default=Path("data/seed_tweets.csv"),
+        default=None,
+        help="Directory containing local .parquet shards (skips Hugging Face download).",
     )
-
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=100_000,
-    )
-
-    parser.add_argument(
-        "--revision",
-        default="main",
-        help="Hugging Face dataset revision or commit hash.",
-    )
-
     args = parser.parse_args()
 
     if args.limit <= 0:
         parser.error("--limit must be greater than zero")
 
-    extract(args.output, args.limit, args.revision)
+    extract(args.output, args.limit, args.revision, args.local_dir)
 
 
 if __name__ == "__main__":

@@ -58,3 +58,7 @@ lerna-debug.log*
 
 # Agent files + Markdowns
 AGENT.md
+
+# Hugging Face data
+tweets_2026/*
+*.parquet
