@@ -25,10 +25,10 @@
 - [x] Write & pass unit/integration tests (`go test ./...`)
 
 ## Phase 3 — Nginx Slot-Based Routing (Prototype)
-- [ ] Configure slot upstreams (`chirp_a` `:8081`, `chirp_b` `:8082`) without ever using `weight=0`
-- [ ] Add trusted-source-only `X-Canary` (`never` | `always` | `auto`) routing and edge stripping
-- [ ] Add custom access log format (upstream address, status, request/upstream response times) & `keepalive_timeout 5s`
-- [ ] Verify `nginx -t`, graceful reload, 100/0, 90/10, and header routing manually
+- [x] Configure slot upstreams (`chirp_a` `:8081`, `chirp_b` `:8082`) without ever using `weight=0`
+- [x] Add trusted-source-only `X-Canary` (`never` | `always` | `auto`) routing and edge stripping
+- [x] Add custom access log format (upstream address, status, request/upstream response times) & `keepalive_timeout 5s`
+- [x] Verify `nginx -t`, graceful reload, 100/0, 90/10, and header routing manually
 
 ## Phase 4 — Grafana k6 Benchmarks & Availability Probe (`loadtest/`)
 - [ ] Write `loadtest/chirp_load.js` (75/20/5 mix, `warmup` + `measure` scenarios, `op:*` tags, `handleSummary` JSON)
