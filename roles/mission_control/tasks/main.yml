@@ -1,0 +1,113 @@
+---
+- name: Ensure local dashboard Go build directory exists (non-root)
+  ansible.builtin.file:
+    path: "{{ project_root }}/dashboard/.build"
+    state: directory
+    mode: "0755"
+
+- name: Build Mission Control Go binary (non-root)
+  ansible.builtin.command:
+    argv:
+      - go
+      - build
+      - -trimpath
+      - -o
+      - "{{ project_root }}/dashboard/.build/chirp-mission-control"
+      - .
+    chdir: "{{ project_root }}/dashboard"
+  changed_when: false
+
+- name: Ensure chirp service group exists
+  ansible.builtin.group:
+    name: "{{ chirp_service_group }}"
+    system: true
+    state: present
+  become: true
+
+- name: Ensure chirp service user exists
+  ansible.builtin.user:
+    name: "{{ chirp_service_user }}"
+    group: "{{ chirp_service_group }}"
+    system: true
+    shell: /usr/bin/nologin
+    create_home: false
+    state: present
+  become: true
+
+- name: Ensure /etc/chirp and /var/lib/chirp-deploy directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - path: "{{ chirp_env_dir }}"
+      owner: root
+      group: "{{ chirp_service_group }}"
+      mode: "0750"
+    - path: "{{ deploy_state_dir }}"
+      owner: "{{ chirp_service_user }}"
+      group: "{{ chirp_service_group }}"
+      mode: "0755"
+    - path: "{{ deploy_runs_dir }}"
+      owner: "{{ deploy_user }}"
+      group: "{{ chirp_service_group }}"
+      mode: "0755"
+  become: true
+
+- name: Install chirp-mission-control binary to /usr/local/bin
+  ansible.builtin.copy:
+    src: "{{ project_root }}/dashboard/.build/chirp-mission-control"
+    dest: /usr/local/bin/chirp-mission-control
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  notify: Restart mission control
+
+- name: Render protected EnvironmentFile for Mission Control
+  ansible.builtin.template:
+    src: mission-control.env.j2
+    dest: "{{ chirp_env_dir }}/mission-control.env"
+    owner: "{{ chirp_service_user }}"
+    group: "{{ chirp_service_group }}"
+    mode: "0600"
+  become: true
+  no_log: true
+  notify: Restart mission control
+
+- name: Install systemd unit for chirp-mission-control
+  ansible.builtin.template:
+    src: chirp-mission-control.service.j2
+    dest: /etc/systemd/system/chirp-mission-control.service
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify:
+    - Reload systemd
+    - Restart mission control
+
+- name: Ensure chirp-mission-control.service is enabled and started
+  ansible.builtin.systemd_service:
+    name: chirp-mission-control.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+
+- name: Flush handlers before verifying Mission Control health
+  ansible.builtin.meta: flush_handlers
+
+- name: Verify Mission Control health endpoint
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ mission_control_port }}/health"
+    method: GET
+    status_code: 200
+    timeout: 5
+  register: mc_health
+  until: mc_health.status == 200
+  retries: 15
+  delay: 1

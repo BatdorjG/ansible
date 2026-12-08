@@ -1,0 +1,115 @@
+---
+- name: Validate target_slot and derive target_port
+  ansible.builtin.set_fact:
+    _target_port: "{{ target_port | default(chirp_a_port if target_slot == 'chirp-a' else chirp_b_port) }}"
+
+- name: Assert app_deploy parameters are valid
+  ansible.builtin.assert:
+    that:
+      - target_slot in ['chirp-a', 'chirp-b']
+      - target_app_mode in ['v1', 'v2_buggy', 'v2_fast']
+      - (_target_port | int) in [chirp_a_port | int, chirp_b_port | int]
+    fail_msg: "Invalid app_deploy parameters: slot={{ target_slot }}, mode={{ target_app_mode }}, port={{ _target_port }}"
+
+- name: Ensure local Go build staging directory exists (non-root)
+  ansible.builtin.file:
+    path: "{{ project_root }}/app/.build"
+    state: directory
+    mode: "0755"
+
+- name: Build Chirp Go binary for {{ target_slot }} (non-root)
+  ansible.builtin.command:
+    argv:
+      - go
+      - build
+      - -trimpath
+      - -o
+      - "{{ project_root }}/app/.build/{{ target_slot }}"
+      - .
+    chdir: "{{ project_root }}/app"
+  changed_when: false
+
+- name: Ensure chirp service group exists
+  ansible.builtin.group:
+    name: "{{ chirp_service_group }}"
+    system: true
+    state: present
+  become: true
+
+- name: Ensure chirp service user exists
+  ansible.builtin.user:
+    name: "{{ chirp_service_user }}"
+    group: "{{ chirp_service_group }}"
+    system: true
+    shell: /usr/bin/nologin
+    create_home: false
+    state: present
+  become: true
+
+- name: Ensure /etc/chirp directory exists
+  ansible.builtin.file:
+    path: "{{ chirp_env_dir }}"
+    state: directory
+    owner: root
+    group: "{{ chirp_service_group }}"
+    mode: "0750"
+  become: true
+
+- name: Install {{ target_slot }} binary to /usr/local/bin
+  ansible.builtin.copy:
+    src: "{{ project_root }}/app/.build/{{ target_slot }}"
+    dest: "/usr/local/bin/{{ target_slot }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  notify: Restart target chirp slot
+
+- name: Render protected EnvironmentFile for {{ target_slot }}
+  ansible.builtin.template:
+    src: chirp.env.j2
+    dest: "{{ chirp_env_dir }}/{{ target_slot }}.env"
+    owner: "{{ chirp_service_user }}"
+    group: "{{ chirp_service_group }}"
+    mode: "0600"
+  become: true
+  no_log: true
+  notify: Restart target chirp slot
+
+- name: Install systemd unit for {{ target_slot }}
+  ansible.builtin.template:
+    src: chirp.service.j2
+    dest: "/etc/systemd/system/{{ target_slot }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify:
+    - Reload systemd
+    - Restart target chirp slot
+
+- name: Ensure {{ target_slot }}.service is enabled and started
+  ansible.builtin.systemd_service:
+    name: "{{ target_slot }}.service"
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+
+- name: Flush handlers so {{ target_slot }} restarts immediately if changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Verify {{ target_slot }} health endpoint and identity headers
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ _target_port }}/health"
+    method: GET
+    status_code: 200
+    timeout: 5
+  register: slot_health
+  until:
+    - slot_health.status == 200
+    - slot_health.x_deploy_slot | default('') == target_slot
+    - slot_health.x_app_version | default('') == target_app_mode
+  retries: 15
+  delay: 1

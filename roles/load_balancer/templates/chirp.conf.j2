@@ -1,0 +1,80 @@
+# Managed by Ansible (roles/load_balancer)
+# Stable slot: {{ lb_stable_slot }} | Canary slot: {{ lb_canary_slot }}
+# Weights: chirp-a={{ lb_chirp_a_weight }}, chirp-b={{ lb_chirp_b_weight }}
+
+log_format chirp_canary '$remote_addr - [$time_iso8601] "$request" '
+                        'status=$status upstream=$upstream_addr '
+                        'upstream_status=$upstream_status '
+                        'slot=$sent_http_x_deploy_slot version=$sent_http_x_app_version '
+                        'req_time=$request_time upstream_time=$upstream_response_time '
+                        'canary_hdr="$http_x_canary" routed=$chirp_upstream';
+
+# Lab-only allowlist for deterministic X-Canary benchmark routing
+geo $is_trusted_canary_client {
+    default   0;
+    127.0.0.1 1;
+    ::1       1;
+}
+
+map "$is_trusted_canary_client:$http_x_canary" $chirp_upstream {
+    default        chirp_weighted;
+    "~*^1:never$"  chirp_stable;
+    "~*^1:always$" chirp_canary;
+    "~*^1:auto$"   chirp_weighted;
+}
+
+upstream chirp_stable {
+    server 127.0.0.1:{{ chirp_a_port if lb_stable_slot == 'chirp-a' else chirp_b_port }};
+    keepalive 32;
+}
+
+upstream chirp_canary {
+    server 127.0.0.1:{{ chirp_b_port if lb_stable_slot == 'chirp-a' else chirp_a_port }};
+    keepalive 32;
+}
+
+# Never render weight=0; mark zero-weight peer as down instead.
+upstream chirp_weighted {
+{% if (lb_chirp_a_weight | int) > 0 %}
+    server 127.0.0.1:{{ chirp_a_port }} weight={{ lb_chirp_a_weight | int }};
+{% else %}
+    server 127.0.0.1:{{ chirp_a_port }} down;
+{% endif %}
+{% if (lb_chirp_b_weight | int) > 0 %}
+    server 127.0.0.1:{{ chirp_b_port }} weight={{ lb_chirp_b_weight | int }};
+{% else %}
+    server 127.0.0.1:{{ chirp_b_port }} down;
+{% endif %}
+    keepalive 32;
+}
+
+server {
+    listen {{ nginx_port }};
+    server_name _;
+
+    keepalive_timeout {{ nginx_keepalive_timeout }}s;
+
+    access_log {{ nginx_access_log }} chirp_canary;
+    error_log  {{ nginx_error_log }} warn;
+
+    location / {
+        proxy_pass http://$chirp_upstream;
+        proxy_http_version 1.1;
+
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Strip X-Canary at the edge before forwarding upstream
+        proxy_set_header X-Canary "";
+
+        # Surface real canary 502/503 failures instead of silently retrying
+        proxy_next_upstream off;
+
+        proxy_connect_timeout 2s;
+        proxy_read_timeout    15s;
+        proxy_send_timeout    15s;
+    }
+}

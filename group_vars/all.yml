@@ -1,27 +1,64 @@
+project_root: "{{ playbook_dir | dirname }}"
+deploy_user: "{{ lookup('env', 'USER') }}"
+chirp_service_user: chirp
+chirp_service_group: chirp
+chirp_env_dir: /etc/chirp
+
+# Ports
 nginx_port: 8080
 chirp_a_port: 8081
 chirp_b_port: 8082
 mission_control_port: 9090
 
+# PostgreSQL (set postgres_port to 9999 if your docker-compose.yml maps 9999:5432)
 postgres_host: 127.0.0.1
 postgres_port: 9999
 postgres_db: chirp
 postgres_user: chirp
+postgres_sslmode: disable
 
-stable_slot: chirp-a
+# Initial slot state (authoritative runtime state lives in deploy_state_file)
 initial_stable_slot: chirp-a
+initial_canary_slot: chirp-b
 initial_stable_build: v1
 initial_stable_app_mode: v1
 
+# Traffic & Nginx draining
 canary_weight: 10
 stable_weight: 90
 promotion_weight: 100
+nginx_keepalive_timeout: 5
+nginx_access_log: /var/log/nginx/chirp_access.log
+nginx_error_log: /var/log/nginx/chirp_error.log
+
+# Persistent state & lock paths
+deploy_state_dir: /var/lib/chirp-deploy
+deploy_runs_dir: /var/lib/chirp-deploy/runs
+deploy_state_file: /var/lib/chirp-deploy/state.json
+deploy_events_file: /var/lib/chirp-deploy/events.jsonl
+deploy_lock_file: /var/lock/chirp-deploy.lock
+
+# App behavior & DB pool budget (2 slots * 25 = 50 < 100 max_connections)
+db_max_connections: 100
+app_max_open_conns: 25
+app_max_idle_conns: 10
+buggy_per_query_delay: 2ms
+test_username: chirp_bench
+
+# k6 defaults
+k6_rate: 160
 k6_vus: 50
 k6_warmup: 5s
+k6_measure_start: 6s
 k6_duration: 15s
 k6_rampdown: 2s
 k6_min_requests: 1000
 
-db_max_connections: 100
-app_max_open_conns: 25
-app_max_idle_conns: 10
+# Calibrated SLA thresholds (from A/A calibration)
+sla:
+  latency_regression_tolerance: 1.15
+  latency_absolute_floor_ms: 5
+  max_error_rate_increase: 0.005
+  minimum_total_requests: 1000
+  minimum_operation_requests: 100
+  evaluate_p1: false

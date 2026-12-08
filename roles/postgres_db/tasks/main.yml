@@ -1,0 +1,142 @@
+---
+- name: Ensure PostgreSQL Docker Compose service is up
+  community.docker.docker_compose_v2:
+    project_src: "{{ project_root }}"
+    services:
+      - postgres
+    state: present
+  environment:
+    DB_PORT: "{{ postgres_port }}"
+    DB_NAME: "{{ postgres_db }}"
+    DB_USER: "{{ postgres_user }}"
+    DB_PASSWORD: "{{ vault_db_password }}"
+    POSTGRES_PASSWORD: "{{ vault_db_password }}"
+    DB_MAX_CONNECTIONS: "{{ db_max_connections }}"
+  no_log: true
+
+- name: Wait for PostgreSQL container to report healthy
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - exec
+      - -T
+      - postgres
+      - pg_isready
+      - -U
+      - "{{ postgres_user }}"
+      - -d
+      - "{{ postgres_db }}"
+    chdir: "{{ project_root }}"
+  register: pg_ready
+  until: pg_ready.rc == 0
+  retries: 30
+  delay: 2
+  changed_when: false
+
+- name: Verify PostgreSQL max_connections budget covers both app slots
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - exec
+      - -T
+      - postgres
+      - psql
+      - -tAc
+      - "SHOW max_connections;"
+      - -U
+      - "{{ postgres_user }}"
+      - -d
+      - "{{ postgres_db }}"
+    chdir: "{{ project_root }}"
+  register: pg_max_conns
+  changed_when: false
+
+- name: Assert PostgreSQL max_connections has headroom above both app pools
+  ansible.builtin.assert:
+    that:
+      - (pg_max_conns.stdout | trim | int) >= (db_max_connections | int)
+      - (pg_max_conns.stdout | trim | int) > ((app_max_open_conns | int) * 2)
+    fail_msg: >-
+      PostgreSQL max_connections={{ pg_max_conns.stdout | trim }} is below required
+      budget (configured min={{ db_max_connections }}, two app slots={{ (app_max_open_conns | int) * 2 }}).
+
+- name: Apply baseline schema and indexes (idempotent)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 \
+      -U "{{ postgres_user }}" -d "{{ postgres_db }}" < "{{ project_root }}/app/schema.sql"
+  args:
+    chdir: "{{ project_root }}"
+    executable: /bin/bash
+  register: schema_apply
+  changed_when: >-
+    (schema_apply.stdout_lines | select('match', '^CREATE ') | list | length) >
+    (schema_apply.stderr_lines | select('search', 'already exists') | list | length)
+
+- name: Check existing seeded tweet count
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - exec
+      - -T
+      - postgres
+      - psql
+      - -tAc
+      - "SELECT COUNT(*) FROM tweets WHERE id NOT LIKE 'usr\\_%' ESCAPE '\\';"
+      - -U
+      - "{{ postgres_user }}"
+      - -d
+      - "{{ postgres_db }}"
+    chdir: "{{ project_root }}"
+  register: seeded_count_before
+  changed_when: false
+
+- name: Run idempotent seed CSV import when database is empty
+  ansible.builtin.shell: |
+    set -euo pipefail
+    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 \
+      -U "{{ postgres_user }}" -d "{{ postgres_db }}" \
+      -c "TRUNCATE TABLE staging_tweets;"
+    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 \
+      -U "{{ postgres_user }}" -d "{{ postgres_db }}" \
+      -c "\copy staging_tweets (id, username, name, text, date, likes, retweets, comments) FROM STDIN WITH (FORMAT csv, HEADER true)" \
+      < "{{ project_root }}/data/seed_tweets.csv"
+    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 \
+      -U "{{ postgres_user }}" -d "{{ postgres_db }}" \
+      < "{{ project_root }}/app/import_seed.sql"
+    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 \
+      -U "{{ postgres_user }}" -d "{{ postgres_db }}" \
+      -c "ANALYZE users; ANALYZE tweets;"
+  args:
+    chdir: "{{ project_root }}"
+    executable: /bin/bash
+  when: (seeded_count_before.stdout | trim | int) == 0 or (force_reseed | default(false) | bool)
+  changed_when: true
+
+- name: Validate imported tweet count
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - exec
+      - -T
+      - postgres
+      - psql
+      - -tAc
+      - "SELECT COUNT(*) FROM tweets;"
+      - -U
+      - "{{ postgres_user }}"
+      - -d
+      - "{{ postgres_db }}"
+    chdir: "{{ project_root }}"
+  register: seeded_count_after
+  changed_when: false
+
+- name: Assert tweets table is populated
+  ansible.builtin.assert:
+    that:
+      - (seeded_count_after.stdout | trim | int) > 0
+    fail_msg: "PostgreSQL tweets table is empty after import."

@@ -1,0 +1,18 @@
+[Unit]
+Description=Chirp Go API ({{ target_slot }})
+After=network.target
+
+[Service]
+Type=simple
+User={{ chirp_service_user }}
+Group={{ chirp_service_group }}
+EnvironmentFile={{ chirp_env_dir }}/{{ target_slot }}.env
+ExecStart=/usr/local/bin/{{ target_slot }}
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

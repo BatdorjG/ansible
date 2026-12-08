@@ -1,0 +1,99 @@
+---
+- name: Bootstrap Chirp Canary Deployment Environment
+  hosts: localhost
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../group_vars/vault.yml
+    - ../group_vars/all.yml
+
+  pre_tasks:
+    - name: Check whether authoritative deployment state already exists
+      ansible.builtin.stat:
+        path: "{{ deploy_state_file }}"
+      register: state_file_stat
+      become: true
+
+    - name: Load existing state.json so re-running bootstrap never clobbers live slots
+      ansible.builtin.slurp:
+        src: "{{ deploy_state_file }}"
+      register: existing_state_raw
+      when: state_file_stat.stat.exists
+      become: true
+
+    - name: Resolve effective stable/canary slot and weights
+      ansible.builtin.set_fact:
+        _existing_state: "{{ (existing_state_raw.content | b64decode | from_json) if state_file_stat.stat.exists else {} }}"
+
+    - name: Set bootstrap slot variables
+      ansible.builtin.set_fact:
+        bootstrap_stable_slot: "{{ _existing_state.stable_slot | default(initial_stable_slot) }}"
+        bootstrap_canary_slot: "{{ _existing_state.canary_slot | default(initial_canary_slot) }}"
+        bootstrap_stable_build: "{{ _existing_state.stable_build | default(initial_stable_build) }}"
+        bootstrap_stable_app_mode: "{{ _existing_state.stable_app_mode | default(initial_stable_app_mode) }}"
+        bootstrap_chirp_a_weight: "{{ (_existing_state.weights['chirp-a'] | int) if (_existing_state.weights is defined and 'chirp-a' in _existing_state.weights) else (100 if (_existing_state.stable_slot | default(initial_stable_slot)) == 'chirp-a' else 0) }}"
+        bootstrap_chirp_b_weight: "{{ (_existing_state.weights['chirp-b'] | int) if (_existing_state.weights is defined and 'chirp-b' in _existing_state.weights) else (100 if (_existing_state.stable_slot | default(initial_stable_slot)) == 'chirp-b' else 0) }}"
+
+  tasks:
+    - name: Bootstrap PostgreSQL database and seed dataset
+      ansible.builtin.include_role:
+        name: postgres_db
+
+    - name: Deploy active stable slot ({{ bootstrap_stable_slot }} -> {{ bootstrap_stable_app_mode }})
+      ansible.builtin.include_role:
+        name: app_deploy
+      vars:
+        target_slot: "{{ bootstrap_stable_slot }}"
+        target_build: "{{ bootstrap_stable_build }}"
+        target_app_mode: "{{ bootstrap_stable_app_mode }}"
+
+    - name: Configure Nginx load balancer for active stable slot
+      ansible.builtin.include_role:
+        name: load_balancer
+      vars:
+        stable_slot: "{{ bootstrap_stable_slot }}"
+        canary_slot: "{{ bootstrap_canary_slot }}"
+        chirp_a_weight: "{{ bootstrap_chirp_a_weight }}"
+        chirp_b_weight: "{{ bootstrap_chirp_b_weight }}"
+        expected_stable_app_mode: "{{ bootstrap_stable_app_mode }}"
+
+    - name: Deploy Mission Control dashboard
+      ansible.builtin.include_role:
+        name: mission_control
+
+    - name: Atomically initialize /var/lib/chirp-deploy/state.json if missing
+      when: not state_file_stat.stat.exists
+      become: true
+      block:
+        - name: Write initial state to temporary file
+          ansible.builtin.copy:
+            dest: "{{ deploy_state_file }}.tmp"
+            owner: "{{ chirp_service_user }}"
+            group: "{{ chirp_service_group }}"
+            mode: "0640"
+            content: |
+              {{
+                {
+                  "stable_slot": initial_stable_slot,
+                  "stable_build": initial_stable_build,
+                  "stable_app_mode": initial_stable_app_mode,
+                  "canary_slot": initial_canary_slot,
+                  "canary_build": None,
+                  "canary_app_mode": None,
+                  "weights": {
+                    "chirp-a": 100 if initial_stable_slot == 'chirp-a' else 0,
+                    "chirp-b": 100 if initial_stable_slot == 'chirp-b' else 0
+                  },
+                  "last_deploy_id": None,
+                  "updated_at": ansible_facts['date_time']['iso8601']
+                } | to_nice_json
+              }}
+
+        - name: Atomically rename temporary state file into place
+          ansible.builtin.command:
+            argv:
+              - mv
+              - -f
+              - "{{ deploy_state_file }}.tmp"
+              - "{{ deploy_state_file }}"
+          changed_when: true

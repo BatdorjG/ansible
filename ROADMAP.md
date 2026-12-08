@@ -37,21 +37,21 @@
 - [x] Verify `v2_buggy` regresses clearly on `op:timeline` p95/p99 and `v2_fast` meets SLA
 
 ## Phase 5 — Mission Control Dashboard (`dashboard/`)
-- [ ] Vendor Chart.js locally (`dashboard/static/vendor/chart.umd.js`)
-- [ ] Implement `dashboard/go.mod`, `main.go` (`127.0.0.1:9090`), `state.go`, `handlers.go`
-- [ ] Enforce constant-time Bearer auth + strict phase/SLA enum validation on `POST /api/event`
-- [ ] Persist audit history to `/var/lib/chirp-deploy/events.jsonl` and reconstruct `/api/state` on restart
-- [ ] Implement `/api/live-feed` proxy through Nginx (`:8080`) with `X-App-Version` & `X-Deploy-Slot`
-- [ ] Build single-page vanilla JS + Chart.js UI (`dashboard/static/index.html`)
-- [ ] Write & pass dashboard tests (`go test ./...`)
+- [x] Vendor Chart.js locally (`dashboard/static/vendor/chart.umd.js`)
+- [x] Implement `dashboard/go.mod`, `main.go` (`127.0.0.1:9090`), `state.go`, `handlers.go`
+- [x] Enforce constant-time Bearer auth + strict phase/SLA enum validation on `POST /api/event`
+- [x] Persist audit history to `/var/lib/chirp-deploy/events.jsonl` and reconstruct `/api/state` on restart
+- [x] Implement `/api/live-feed` proxy through Nginx (`:8080`) with `X-App-Version` & `X-Deploy-Slot`
+- [x] Build single-page vanilla JS + Chart.js UI (`dashboard/static/index.html`)
+- [x] Write & pass dashboard tests (`go test ./...`)
 
 ## Phase 6 — Ansible Roles & Bootstrap (`roles/`, `playbooks/00_bootstrap.yml`)
-- [ ] Implement `roles/postgres_db` (Compose lifecycle, health wait, schema, idempotent seed)
-- [ ] Implement `roles/app_deploy` (binary deploy per slot, `0600` `EnvironmentFile`, `no_log: true`, systemd unit)
-- [ ] Implement `roles/load_balancer` (Jinja2 Nginx config, `nginx -t`, graceful reload, drain wait)
-- [ ] Implement `roles/mission_control` (binary deploy, `0600` `EnvironmentFile`, systemd unit)
-- [ ] Write `playbooks/00_bootstrap.yml` with atomic initial `state.json`
-- [ ] Verify syntax check and idempotent double-run of `00_bootstrap.yml`
+- [x] Implement `roles/postgres_db` (Compose lifecycle, health wait, schema, idempotent seed)
+- [x] Implement `roles/app_deploy` (binary deploy per slot, `0600` `EnvironmentFile`, `no_log: true`, systemd unit)
+- [x] Implement `roles/load_balancer` (Jinja2 Nginx config, `nginx -t`, graceful reload, drain wait)
+- [x] Implement `roles/mission_control` (binary deploy, `0600` `EnvironmentFile`, systemd unit)
+- [x] Write `playbooks/00_bootstrap.yml` with atomic initial `state.json`
+- [x] Verify syntax check and idempotent double-run of `00_bootstrap.yml`
 
 ## Phase 7 — Ansible Canary State Machine (`playbooks/site.yml` & `playbooks/tasks/`)
 - [ ] Implement `acquire_deploy_lock.yml` & `release_deploy_lock.yml` (`flock`)

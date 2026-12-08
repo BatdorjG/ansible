@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Chirp Mission Control</title>
+  <script src="/vendor/chart.umd.js"></script>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --blue: #58a6ff;
+      --green: #3fb950;
+      --amber: #d29922;
+      --red: #f85149;
+      --purple: #bc8cff;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+    }
+    h1 { font-size: 1.35rem; letter-spacing: 0.02em; }
+    h2 { font-size: 0.95rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 12px; }
+    .meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 0.85rem; color: var(--muted); }
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      background: #21262d;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .badge.ok { background: rgba(63, 185, 80, 0.15); color: var(--green); border-color: var(--green); }
+    .badge.warn { background: rgba(210, 153, 34, 0.15); color: var(--amber); border-color: var(--amber); }
+    .badge.err { background: rgba(248, 81, 73, 0.15); color: var(--red); border-color: var(--red); }
+    .badge.info { background: rgba(88, 166, 255, 0.15); color: var(--blue); border-color: var(--blue); }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .slot-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .slot-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+    }
+    .slot-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; }
+    .slot-name { font-size: 1.15rem; font-weight: 700; margin: 4px 0; }
+    .kv { font-size: 0.85rem; color: var(--muted); }
+    .kv strong { color: var(--text); }
+
+    .chart-wrap { position: relative; height: 220px; width: 100%; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .scroll-box { max-height: 280px; overflow-y: auto; }
+
+    .tweet-item {
+      border-bottom: 1px solid var(--border);
+      padding: 8px 0;
+      font-size: 0.85rem;
+    }
+    .tweet-item:last-child { border-bottom: none; }
+    .tweet-head { display: flex; justify-content: space-between; color: var(--muted); font-size: 0.76rem; margin-bottom: 2px; }
+    .tweet-user { color: var(--blue); font-weight: 600; }
+    .reason-box { margin-top: 10px; font-size: 0.84rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Chirp Mission Control</h1>
+      <div class="meta-row">
+        <span>Deploy ID: <strong id="deploy-id">-</strong></span>
+        <span>Updated: <strong id="updated-at">-</strong></span>
+      </div>
+    </div>
+    <div class="meta-row">
+      <span>Phase:</span> <span id="phase-badge" class="badge">IDLE</span>
+      <span>SLA:</span> <span id="sla-badge" class="badge">N/A</span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Deployment Slots</h2>
+      <div class="slot-grid">
+        <div class="slot-box">
+          <div class="slot-label">Stable Slot</div>
+          <div class="slot-name" id="stable-slot">chirp-a</div>
+          <div class="kv">Build: <strong id="stable-build">-</strong></div>
+          <div class="kv">Mode: <strong id="stable-mode">-</strong></div>
+          <div class="kv">Weight: <strong id="stable-weight">100%</strong></div>
+        </div>
+        <div class="slot-box">
+          <div class="slot-label">Canary Slot</div>
+          <div class="slot-name" id="canary-slot">chirp-b</div>
+          <div class="kv">Build: <strong id="canary-build">-</strong></div>
+          <div class="kv">Mode: <strong id="canary-mode">-</strong></div>
+          <div class="kv">Weight: <strong id="canary-weight">0%</strong></div>
+        </div>
+      </div>
+      <div class="reason-box">Reason: <span id="deploy-reason">-</span></div>
+      <div class="reason-box">SLA Thresholds: <span id="sla-thresholds">-</span></div>
+    </div>
+
+    <div class="card">
+      <h2>Traffic Distribution</h2>
+      <div class="chart-wrap">
+        <canvas id="trafficChart"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Latency Comparison (Baseline vs Canary, ms)</h2>
+      <div class="chart-wrap">
+        <canvas id="latencyChart"></canvas>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Benchmark Metrics</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Operation</th>
+            <th>Base p95 / p99</th>
+            <th>Canary p95 / p99</th>
+            <th>Requests (B / C)</th>
+          </tr>
+        </thead>
+        <tbody id="metrics-tbody">
+          <tr><td colspan="4" style="color: var(--muted);">No benchmark metrics yet</td></tr>
+        </tbody>
+      </table>
+      <div class="reason-box">Error Rate (Base / Canary): <strong id="error-rates">-</strong></div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Live Tweet Feed (via Nginx)</h2>
+      <div class="meta-row" style="margin-bottom: 10px;">
+        <span>Served by Slot:</span> <span id="feed-slot" class="badge info">-</span>
+        <span>Version:</span> <span id="feed-version" class="badge info">-</span>
+      </div>
+      <div id="live-feed" class="scroll-box">
+        <div class="kv">Waiting for feed...</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Durable Deployment Audit History</h2>
+      <div class="scroll-box">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Phase</th>
+              <th>Slot / Build</th>
+              <th>SLA</th>
+              <th>Reason</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody">
+            <tr><td colspan="5" style="color: var(--muted);">No events recorded</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const trafficChart = new Chart(document.getElementById('trafficChart'), {
+      type: 'doughnut',
+      data: {
+        labels: ['chirp-a', 'chirp-b'],
+        datasets: [{
+          data: [100, 0],
+          backgroundColor: ['#58a6ff', '#bc8cff'],
+          borderColor: '#161b22',
+          borderWidth: 2
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { labels: { color: '#e6edf3' } }
+        }
+      }
+    });
+
+    const latencyChart = new Chart(document.getElementById('latencyChart'), {
+      type: 'bar',
+      data: {
+        labels: ['Timeline p95', 'Timeline p99', 'Search p95', 'Search p99', 'Post p95', 'Post p99'],
+        datasets: [
+          { label: 'Baseline (ms)', data: [0, 0, 0, 0, 0, 0], backgroundColor: '#58a6ff' },
+          { label: 'Canary (ms)', data: [0, 0, 0, 0, 0, 0], backgroundColor: '#d29922' }
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        scales: {
+          x: { ticks: { color: '#8b949e' }, grid: { color: '#21262d' } },
+          y: { beginAtZero: true, ticks: { color: '#8b949e' }, grid: { color: '#21262d' } }
+        },
+        plugins: {
+          legend: { labels: { color: '#e6edf3' } }
+        }
+      }
+    });
+
+    function phaseClass(phase) {
+      if (phase === 'PROMOTED' || phase === 'IDLE') return 'ok';
+      if (phase === 'FAILED' || phase === 'ROLLED_BACK' || phase === 'ABORTED') return 'err';
+      return 'warn';
+    }
+
+    function slaClass(sla) {
+      if (sla === 'PASS') return 'ok';
+      if (sla === 'FAIL' || sla === 'INVALID') return 'err';
+      return '';
+    }
+
+    function fmtMs(v) {
+      return typeof v === 'number' && v > 0 ? v.toFixed(2) + ' ms' : '-';
+    }
+
+    function renderState(s) {
+      document.getElementById('deploy-id').textContent = s.deploy_id || '-';
+      document.getElementById('updated-at').textContent = s.updated_at || '-';
+
+      const pBadge = document.getElementById('phase-badge');
+      pBadge.textContent = s.phase || 'IDLE';
+      pBadge.className = 'badge ' + phaseClass(s.phase);
+
+      const sBadge = document.getElementById('sla-badge');
+      sBadge.textContent = s.sla_result || 'N/A';
+      sBadge.className = 'badge ' + slaClass(s.sla_result);
+
+      const weights = s.weights || {};
+      document.getElementById('stable-slot').textContent = s.stable_slot || '-';
+      document.getElementById('stable-build').textContent = s.stable_build || '-';
+      document.getElementById('stable-mode').textContent = s.stable_app_mode || '-';
+      document.getElementById('stable-weight').textContent = (weights[s.stable_slot] ?? 0) + '%';
+
+      document.getElementById('canary-slot').textContent = s.canary_slot || '-';
+      document.getElementById('canary-build').textContent = s.canary_build || '-';
+      document.getElementById('canary-mode').textContent = s.canary_app_mode || '-';
+      document.getElementById('canary-weight').textContent = (weights[s.canary_slot] ?? 0) + '%';
+
+      document.getElementById('deploy-reason').textContent = s.reason || '-';
+
+      if (s.sla_thresholds) {
+        const th = s.sla_thresholds;
+        document.getElementById('sla-thresholds').textContent =
+          `tol=${th.latency_regression_tolerance}x, floor=${th.latency_absolute_floor_ms}ms, max_err_delta=${th.max_error_rate_increase}, min_reqs=${th.minimum_total_requests}`;
+      } else {
+        document.getElementById('sla-thresholds').textContent = '-';
+      }
+
+      // Traffic chart
+      trafficChart.data.datasets[0].data = [weights['chirp-a'] ?? 0, weights['chirp-b'] ?? 0];
+      trafficChart.update('none');
+
+      // Latency chart + metrics table
+      const b = s.baseline_metrics || {};
+      const c = s.canary_metrics || {};
+      latencyChart.data.datasets[0].data = [
+        b.timeline_p95_ms || 0, b.timeline_p99_ms || 0,
+        b.search_p95_ms || 0, b.search_p99_ms || 0,
+        b.post_p95_ms || 0, b.post_p99_ms || 0
+      ];
+      latencyChart.data.datasets[1].data = [
+        c.timeline_p95_ms || 0, c.timeline_p99_ms || 0,
+        c.search_p95_ms || 0, c.search_p99_ms || 0,
+        c.post_p95_ms || 0, c.post_p99_ms || 0
+      ];
+      latencyChart.update('none');
+
+      const tbody = document.getElementById('metrics-tbody');
+      tbody.textContent = '';
+      const rows = [
+        ['timeline', b.timeline_p95_ms, b.timeline_p99_ms, c.timeline_p95_ms, c.timeline_p99_ms, b.timeline_requests, c.timeline_requests],
+        ['search', b.search_p95_ms, b.search_p99_ms, c.search_p95_ms, c.search_p99_ms, b.search_requests, c.search_requests],
+        ['post', b.post_p95_ms, b.post_p99_ms, c.post_p95_ms, c.post_p99_ms, b.post_requests, c.post_requests]
+      ];
+      for (const [op, bp95, bp99, cp95, cp99, bcnt, ccnt] of rows) {
+        const tr = document.createElement('tr');
+        [op, `${fmtMs(bp95)} / ${fmtMs(bp99)}`, `${fmtMs(cp95)} / ${fmtMs(cp99)}`, `${bcnt ?? '-'} / ${ccnt ?? '-'}`].forEach((val) => {
+          const td = document.createElement('td');
+          td.textContent = val;
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      }
+
+      const bErr = typeof b.error_rate === 'number' ? (b.error_rate * 100).toFixed(3) + '%' : '-';
+      const cErr = typeof c.error_rate === 'number' ? (c.error_rate * 100).toFixed(3) + '%' : '-';
+      document.getElementById('error-rates').textContent = `${bErr} / ${cErr}`;
+
+      // Audit history table
+      const auditBody = document.getElementById('audit-tbody');
+      auditBody.textContent = '';
+      const events = s.events || [];
+      if (events.length === 0) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 5;
+        td.style.color = 'var(--muted)';
+        td.textContent = 'No events recorded';
+        tr.appendChild(td);
+        auditBody.appendChild(tr);
+      } else {
+        for (const ev of events) {
+          const tr = document.createElement('tr');
+          const cells = [
+            (ev.timestamp || '').replace('T', ' ').replace('Z', ''),
+            ev.phase || '-',
+            [ev.slot, ev.build].filter(Boolean).join(' / ') || '-',
+            ev.sla_result || '-',
+            ev.reason || '-'
+          ];
+          cells.forEach((val) => {
+            const td = document.createElement('td');
+            td.textContent = val;
+            tr.appendChild(td);
+          });
+          auditBody.appendChild(tr);
+        }
+      }
+    }
+
+    function renderFeed(feed) {
+      document.getElementById('feed-slot').textContent = feed.deploy_slot || 'unknown';
+      document.getElementById('feed-version').textContent = feed.app_version || 'unknown';
+
+      const container = document.getElementById('live-feed');
+      container.textContent = '';
+
+      const tweets = feed.tweets || [];
+      if (tweets.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'kv';
+        empty.textContent = 'No tweets returned.';
+        container.appendChild(empty);
+        return;
+      }
+
+      for (const t of tweets) {
+        const item = document.createElement('div');
+        item.className = 'tweet-item';
+
+        const head = document.createElement('div');
+        head.className = 'tweet-head';
+
+        const user = document.createElement('span');
+        user.className = 'tweet-user';
+        const u = t.username || 'unknown';
+        user.textContent = u.startsWith('@') ? u : '@' + u;
+
+        const meta = document.createElement('span');
+        meta.textContent = t.created_at || t.id || '';
+
+        head.appendChild(user);
+        head.appendChild(meta);
+
+        const body = document.createElement('div');
+        body.textContent = t.content || t.text || '';
+
+        item.appendChild(head);
+        item.appendChild(body);
+        container.appendChild(item);
+      }
+    }
+
+    async function poll() {
+      try {
+        const stateRes = await fetch('/api/state', { cache: 'no-store' });
+        if (stateRes.ok) {
+          renderState(await stateRes.json());
+        }
+      } catch (err) {
+        console.error('state poll failed:', err);
+      }
+
+      try {
+        const feedRes = await fetch('/api/live-feed', { cache: 'no-store' });
+        if (feedRes.ok) {
+          renderFeed(await feedRes.json());
+        }
+      } catch (err) {
+        console.error('live-feed poll failed:', err);
+      }
+    }
+
+    poll();
+    setInterval(poll, 2000);
+  </script>
+</body>
+</html>

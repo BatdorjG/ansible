@@ -9,6 +9,7 @@ bin/
 *.dylib
 *.test
 *.out
+.build/
 
 # Python env files
 *.retry
