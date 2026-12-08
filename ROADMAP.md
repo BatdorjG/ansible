@@ -31,10 +31,10 @@
 - [x] Verify `nginx -t`, graceful reload, 100/0, 90/10, and header routing manually
 
 ## Phase 4 — Grafana k6 Benchmarks & Availability Probe (`loadtest/`)
-- [ ] Write `loadtest/chirp_load.js` (75/20/5 mix, `warmup` + `measure` scenarios, `op:*` tags, `handleSummary` JSON)
-- [ ] Write `loadtest/availability_probe.js` (`CANARY_MODE=auto`, JSON summary of non-2xx & connection errors)
-- [ ] Run A/A calibration (`v1` vs `v1`) and record calibrated tolerance
-- [ ] Verify `v2_buggy` regresses clearly on `op:timeline` p95/p99 and `v2_fast` meets SLA
+- [x] Write `loadtest/chirp_load.js` (75/20/5 mix, `warmup` + `measure` scenarios, `op:*` tags, `handleSummary` JSON)
+- [x] Write `loadtest/availability_probe.js` (`CANARY_MODE=auto`, JSON summary of non-2xx & connection errors)
+- [x] Run A/A calibration (`v1` vs `v1`) and record calibrated tolerance
+- [x] Verify `v2_buggy` regresses clearly on `op:timeline` p95/p99 and `v2_fast` meets SLA
 
 ## Phase 5 — Mission Control Dashboard (`dashboard/`)
 - [ ] Vendor Chart.js locally (`dashboard/static/vendor/chart.umd.js`)
