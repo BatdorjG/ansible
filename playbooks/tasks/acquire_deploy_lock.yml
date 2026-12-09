@@ -1,0 +1,72 @@
+---
+- name: Acquire exclusive deployment lock on {{ deploy_lock_file }}
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import fcntl, os, signal, sys, time
+
+        lock_path = sys.argv[1]
+        deploy_id = sys.argv[2]
+
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        r_fd, w_fd = os.pipe()
+        pid = os.fork()
+        if pid > 0:
+            os.close(w_fd)
+            chunks = []
+            while True:
+                data = os.read(r_fd, 256)
+                if not data:
+                    break
+                chunks.append(data)
+            os.close(r_fd)
+            msg = b"".join(chunks).decode("utf-8", "replace").strip()
+            if msg.startswith("OK "):
+                print(msg.split()[1])
+                sys.exit(0)
+            sys.stderr.write((msg or "failed to acquire lock") + "\n")
+            sys.exit(1)
+
+        os.close(r_fd)
+        try:
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.write(w_fd, b"LOCKED: another deployment already holds the lock\n")
+            os.close(w_fd)
+            os._exit(1)
+        except Exception as exc:
+            os.write(w_fd, f"ERROR: {exc}\n".encode("utf-8"))
+            os.close(w_fd)
+            os._exit(1)
+
+        os.setsid()
+        os.ftruncate(lock_fd, 0)
+        os.lseek(lock_fd, 0, os.SEEK_SET)
+        os.write(lock_fd, f"pid={os.getpid()} deploy_id={deploy_id}\n".encode("utf-8"))
+
+        os.write(w_fd, f"OK {os.getpid()}\n".encode("utf-8"))
+        os.close(w_fd)
+
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        if devnull > 2:
+            os.close(devnull)
+
+        signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+        signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
+        while True:
+            time.sleep(60)
+      - "{{ deploy_lock_file }}"
+      - "{{ deploy_id }}"
+  register: _lock_acquire
+  become: true
+  changed_when: true
+
+- name: Record acquired lock state and holder PID
+  ansible.builtin.set_fact:
+    deploy_lock_acquired: true
+    deploy_lock_pid: "{{ _lock_acquire.stdout | trim }}"

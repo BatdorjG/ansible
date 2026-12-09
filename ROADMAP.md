@@ -54,12 +54,12 @@
 - [x] Verify syntax check and idempotent double-run of `00_bootstrap.yml`
 
 ## Phase 7 — Ansible Canary State Machine (`playbooks/site.yml` & `playbooks/tasks/`)
-- [ ] Implement `acquire_deploy_lock.yml` & `release_deploy_lock.yml` (`flock`)
-- [ ] Implement `load_deployment_state.yml` & `persist_deployment_state.yml` (atomic rename)
-- [ ] Implement `set_nginx_weights.yml` & `notify_dashboard.yml` (best-effort, `failed_when: false`)
-- [ ] Implement `run_benchmark.yml` (non-root k6, benchmark POST cleanup, role-named artifacts)
-- [ ] Implement `evaluate_sla.yml` (sample floor validity -> `INVALID`/`ABORTED`, per-op p95/p99 + error delta)
-- [ ] Assemble `playbooks/site.yml` (`PREFLIGHT` -> `PROMOTED`, resilient `rescue` with `ROLLED_BACK` vs `FAILED`, `always` cleanup)
+- [x] Implement `acquire_deploy_lock.yml` & `release_deploy_lock.yml` (`flock`)
+- [x] Implement `load_deployment_state.yml` & `persist_deployment_state.yml` (atomic rename)
+- [x] Implement `set_nginx_weights.yml` & `notify_dashboard.yml` (best-effort, `failed_when: false`)
+- [x] Implement `run_benchmark.yml` (non-root k6, benchmark POST cleanup, role-named artifacts)
+- [x] Implement `evaluate_sla.yml` (sample floor validity -> `INVALID`/`ABORTED`, per-op p95/p99 + error delta)
+- [x] Assemble `playbooks/site.yml` (`PREFLIGHT` -> `PROMOTED`, resilient `rescue` with `ROLLED_BACK` vs `FAILED`, `always` cleanup)
 
 ## Phase 8 — Full Validation Matrix & Documentation
 - [ ] Verify all 13 deployment test scenarios from `AGENT.md` Section 12.4

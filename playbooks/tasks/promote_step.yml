@@ -1,0 +1,88 @@
+---
+- name: Compute weights for {{ step_canary_weight }}% canary promotion step
+  ansible.builtin.set_fact:
+    step_stable_weight: "{{ (promotion_weight | int) - (step_canary_weight | int) }}"
+    step_weights:
+      chirp-a: "{{ (step_canary_weight | int) if canary_slot == 'chirp-a' else ((promotion_weight | int) - (step_canary_weight | int)) }}"
+      chirp-b: "{{ (step_canary_weight | int) if canary_slot == 'chirp-b' else ((promotion_weight | int) - (step_canary_weight | int)) }}"
+    step_bench_file: "{{ deploy_run_dir }}/k6_canary_step_{{ step_canary_weight }}.json"
+
+- name: Notify Mission Control — PROMOTING ({{ step_stable_weight }}/{{ step_canary_weight }})
+  ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+  vars:
+    notify_phase: "PROMOTING"
+    notify_weights: "{{ step_weights }}"
+    notify_sla_result: "{{ sla_result }}"
+    notify_reason: "Ramping {{ canary_slot }} ({{ target_build }}) to {{ step_canary_weight }}% traffic"
+
+- name: Shift Nginx to {{ step_stable_weight }}/{{ step_canary_weight }}
+  ansible.builtin.include_tasks: tasks/set_nginx_weights.yml
+  vars:
+    target_nginx_stable_slot: "{{ stable_slot }}"
+    target_nginx_canary_slot: "{{ canary_slot }}"
+    target_nginx_weights: "{{ step_weights }}"
+    verify_expected_app_mode: "{{ stable_app_mode }}"
+
+- name: Persist {{ step_stable_weight }}/{{ step_canary_weight }} weights to state.json
+  ansible.builtin.include_tasks: tasks/persist_deployment_state.yml
+  vars:
+    persist_stable_slot: "{{ stable_slot }}"
+    persist_stable_build: "{{ stable_build }}"
+    persist_stable_app_mode: "{{ stable_app_mode }}"
+    persist_canary_slot: "{{ canary_slot }}"
+    persist_canary_build: "{{ target_build }}"
+    persist_canary_app_mode: "{{ target_app_mode }}"
+    persist_weights: "{{ step_weights }}"
+
+- name: Keep current_weights synced with active ramp step
+  ansible.builtin.set_fact:
+    current_weights: "{{ step_weights }}"
+
+- name: Notify Mission Control — CANARY_BENCHMARK ({{ step_canary_weight }}% step starting)
+  ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+  vars:
+    notify_phase: "CANARY_BENCHMARK"
+    notify_weights: "{{ step_weights }}"
+    notify_reason: "Benchmarking {{ step_canary_weight }}% canary traffic split (CANARY_MODE={{ ramp_benchmark_mode | default('auto') }})"
+
+- name: Run k6 benchmark at {{ step_canary_weight }}% canary traffic
+  ansible.builtin.include_tasks: tasks/run_benchmark.yml
+  vars:
+    benchmark_role: "canary_step_{{ step_canary_weight }}"
+    benchmark_canary_mode: "{{ ramp_benchmark_mode | default('auto') }}"
+    benchmark_output_file: "{{ step_bench_file }}"
+    benchmark_metrics_var: "canary_metrics_payload"
+
+- name: Notify Mission Control — CANARY_BENCHMARK ({{ step_canary_weight }}% step results)
+  ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+  vars:
+    notify_phase: "CANARY_BENCHMARK"
+    notify_weights: "{{ step_weights }}"
+    notify_metrics: "{{ canary_metrics_payload }}"
+    notify_reason: "{{ step_canary_weight }}% ramp benchmark complete ({{ canary_metrics_payload.total_requests }} requests)"
+
+- name: Re-evaluate SLA for {{ step_canary_weight }}% canary step
+  ansible.builtin.include_tasks: tasks/evaluate_sla.yml
+  vars:
+    sla_canary_file: "{{ step_bench_file }}"
+
+- name: Notify Mission Control — SLA_EVALUATION ({{ step_canary_weight }}% step)
+  ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+  vars:
+    notify_phase: "SLA_EVALUATION"
+    notify_weights: "{{ step_weights }}"
+    notify_metrics: "{{ canary_metrics_payload }}"
+    notify_sla_result: "{{ sla_result }}"
+    notify_sla_thresholds: "{{ sla }}"
+    notify_reason: "[{{ step_canary_weight }}% step] {{ sla_reason }}"
+
+- name: Trigger rollback if {{ step_canary_weight }}% step failed SLA
+  when: sla_result != 'PASS'
+  block:
+    - name: Record mid-ramp SLA failure reason
+      ansible.builtin.set_fact:
+        failure_reason: "SLA {{ sla_result }} at {{ step_canary_weight }}% ramp step: {{ sla_reason }}"
+
+    - name: Fail to trigger automatic rollback to {{ stable_slot }}
+      ansible.builtin.fail:
+        msg: "{{ failure_reason }}"

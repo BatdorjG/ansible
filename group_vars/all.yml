@@ -62,3 +62,12 @@ sla:
   minimum_total_requests: 1000
   minimum_operation_requests: 100
   evaluate_p1: false
+ 
+# Canary observation & continuous availability probe
+canary_observation_seconds: 10
+canary_observation_max_5xx_rate: 0.01
+probe_rate: 8
+probe_duration: 15m 
+
+promotion_step: 20
+ramp_benchmark_mode: auto

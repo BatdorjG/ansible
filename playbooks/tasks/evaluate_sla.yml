@@ -1,0 +1,127 @@
+---
+- name: Evaluate SLA validity and per-operation thresholds
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import json, os, sys
+
+        base_path, can_path, sla_json = sys.argv[1], sys.argv[2], sys.argv[3]
+        sla = json.loads(sla_json)
+
+        tol = float(sla.get("latency_regression_tolerance", 1.15))
+        floor_ms = float(sla.get("latency_absolute_floor_ms", 5.0))
+        max_err_delta = float(sla.get("max_error_rate_increase", 0.005))
+        min_total = int(sla.get("minimum_total_requests", 1000))
+        min_op = int(sla.get("minimum_operation_requests", 100))
+
+        def out(result, reason, details=None):
+            print(json.dumps({
+                "sla_result": result,
+                "reason": reason,
+                "details": details or [],
+            }))
+            sys.exit(0)
+
+        def load_summary(path, label):
+            if not os.path.exists(path):
+                return None, f"{label} summary missing: {path}"
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception as exc:
+                return None, f"{label} summary unreadable/malformed: {exc}"
+            if not isinstance(data, dict):
+                return None, f"{label} summary is not a JSON object"
+            return data, None
+
+        base, err = load_summary(base_path, "baseline")
+        if err:
+            out("INVALID", err)
+        can, err = load_summary(can_path, "canary")
+        if err:
+            out("INVALID", err)
+
+        # 1. Validity checks first (never PASS on insufficient/malformed samples)
+        for label, d in (("baseline", base), ("canary", can)):
+            total = d.get("total_requests")
+            if not isinstance(total, (int, float)) or total < min_total:
+                out("INVALID", f"{label} total_requests={total} is below minimum_total_requests={min_total}")
+            if d.get("min_requests_met") is False:
+                out("INVALID", f"{label} reported min_requests_met=false")
+            ops = d.get("operations")
+            if not isinstance(ops, dict):
+                out("INVALID", f"{label} missing operations block")
+            for required_op in ("timeline", "search", "post"):
+                op_data = ops.get(required_op)
+                if not isinstance(op_data, dict):
+                    out("INVALID", f"{label} missing operation '{required_op}'")
+                for field in ("count", "error_rate", "p95", "p99"):
+                    if not isinstance(op_data.get(field), (int, float)):
+                        out("INVALID", f"{label} operation '{required_op}' missing numeric field '{field}'")
+
+            tl_count = ops["timeline"]["count"]
+            if tl_count < min_op:
+                out("INVALID", f"{label} timeline sample count={tl_count} < minimum_operation_requests={min_op}")
+
+        # 2. SLA threshold comparisons
+        violations = []
+        details = []
+
+        base_agg_err = float(base.get("error_rate", 0.0))
+        can_agg_err = float(can.get("error_rate", 0.0))
+        if (can_agg_err - base_agg_err) > max_err_delta:
+            violations.append(
+                f"aggregate error_rate delta {(can_agg_err - base_agg_err):.4f} > {max_err_delta:.4f}"
+            )
+
+        for op in ("timeline", "search", "post"):
+            b = base["operations"][op]
+            c = can["operations"][op]
+            gated = (op == "timeline") or (b["count"] >= min_op and c["count"] >= min_op)
+            if not gated:
+                details.append(f"{op}: skipped gating (counts base={b['count']} can={c['count']} < {min_op})")
+                continue
+
+            for pct in ("p95", "p99"):
+                b_val = float(b[pct])
+                c_val = float(c[pct])
+                allowed = max(b_val * tol, b_val + floor_ms)
+                details.append(f"{op}.{pct}: base={b_val:.2f}ms can={c_val:.2f}ms allowed={allowed:.2f}ms")
+                if c_val > allowed:
+                    violations.append(
+                        f"{op}.{pct} regressed: canary={c_val:.2f}ms > allowed={allowed:.2f}ms (base={b_val:.2f}ms)"
+                    )
+
+            err_delta = float(c["error_rate"]) - float(b["error_rate"])
+            if err_delta > max_err_delta:
+                violations.append(f"{op}.error_rate delta {err_delta:.4f} > {max_err_delta:.4f}")
+
+        if violations:
+            out("FAIL", "; ".join(violations), details)
+
+        out("PASS", "All gated operation latency and error-rate thresholds satisfied", details)
+      - "{{ deploy_run_dir }}/k6_baseline.json"
+      - "{{ sla_canary_file | default(deploy_run_dir ~ '/k6_canary.json') }}"
+      - "{{ sla | to_json }}"
+  become: false
+  register: _sla_eval_cmd
+  changed_when: false
+
+- name: Parse SLA evaluation result
+  ansible.builtin.set_fact:
+    _sla_eval: "{{ _sla_eval_cmd.stdout | from_json }}"
+
+- name: Record SLA evaluation facts
+  ansible.builtin.set_fact:
+    sla_result: "{{ _sla_eval.sla_result }}"
+    sla_reason: "{{ _sla_eval.reason }}"
+    sla_details: "{{ _sla_eval.details }}"
+
+- name: Print SLA evaluation breakdown
+  ansible.builtin.debug:
+    msg:
+      sla_result: "{{ sla_result }}"
+      reason: "{{ sla_reason }}"
+      details: "{{ sla_details }}"

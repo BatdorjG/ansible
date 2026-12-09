@@ -5,13 +5,13 @@ import { Counter, Rate, Trend } from 'k6/metrics';
 
 const TARGET_URL = (__ENV.TARGET_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
 const CANARY_MODE = (__ENV.CANARY_MODE || 'never').trim();
-const K6_VUS = parseInt(__ENV.K6_VUS || '50', 10);
-const K6_WARMUP = __ENV.K6_WARMUP || '5s';
-const K6_DURATION = __ENV.K6_DURATION || '15s';
-const K6_RAMPDOWN = __ENV.K6_RAMPDOWN || '2s';
-const K6_MIN_REQUESTS = parseInt(__ENV.K6_MIN_REQUESTS || '1000', 10);
+const BENCH_RATE = parseInt(__ENV.BENCH_RATE || '160', 10);
+const BENCH_VUS = parseInt(__ENV.BENCH_VUS || '50', 10);
+const BENCH_WARMUP = __ENV.BENCH_WARMUP || '5s';
+const BENCH_DURATION = __ENV.BENCH_DURATION || '15s';
+const BENCH_RAMPDOWN = __ENV.BENCH_RAMPDOWN || '2s';
+const BENCH_MIN_REQUESTS = parseInt(__ENV.BENCH_MIN_REQUESTS || '1000', 10);
 const SUMMARY_OUT = __ENV.SUMMARY_OUT || 'k6_summary.json';
-const K6_RATE = parseInt(__ENV.K6_RATE || '160', 10);
 
 function defaultMeasureStart(warmup) {
   const match = /^(\d+(?:\.\d+)?)s$/.exec(warmup.trim());
@@ -21,7 +21,7 @@ function defaultMeasureStart(warmup) {
   return '6s';
 }
 
-const K6_MEASURE_START = __ENV.K6_MEASURE_START || defaultMeasureStart(K6_WARMUP);
+const BENCH_MEASURE_START = __ENV.BENCH_MEASURE_START || defaultMeasureStart(BENCH_WARMUP);
 
 if (!['never', 'always', 'auto'].includes(CANARY_MODE)) {
   throw new Error(`Invalid CANARY_MODE="${CANARY_MODE}" (expected never | always | auto)`);
@@ -67,23 +67,23 @@ export const options = {
   scenarios: {
     warmup: {
       executor: 'constant-arrival-rate',
-      rate: K6_RATE,
+      rate: BENCH_RATE,
       timeUnit: '1s',
-      duration: K6_WARMUP,
-      preAllocatedVUs: K6_VUS,
-      maxVUs: K6_VUS * 2,
+      duration: BENCH_WARMUP,
+      preAllocatedVUs: BENCH_VUS,
+      maxVUs: BENCH_VUS * 2,
       startTime: '0s',
       gracefulStop: '1s',
     },
     measure: {
       executor: 'constant-arrival-rate',
-      rate: K6_RATE,
+      rate: BENCH_RATE,
       timeUnit: '1s',
-      duration: K6_DURATION,
-      preAllocatedVUs: K6_VUS,
-      maxVUs: K6_VUS * 2,
-      startTime: K6_MEASURE_START,
-      gracefulStop: K6_RAMPDOWN,
+      duration: BENCH_DURATION,
+      preAllocatedVUs: BENCH_VUS,
+      maxVUs: BENCH_VUS * 2,
+      startTime: BENCH_MEASURE_START,
+      gracefulStop: BENCH_RAMPDOWN,
     },
   },
   thresholds: {
@@ -194,14 +194,14 @@ export function handleSummary(data) {
   const summary = {
     target_url: TARGET_URL,
     canary_mode: CANARY_MODE,
-    rate_rps: K6_RATE,
-    vus: K6_VUS,
-    warmup: K6_WARMUP,
-    measure_start: K6_MEASURE_START,
-    duration: K6_DURATION,
-    min_requests_required: K6_MIN_REQUESTS,
+    rate_rps: BENCH_RATE,
+    vus: BENCH_VUS,
+    warmup: BENCH_WARMUP,
+    measure_start: BENCH_MEASURE_START,
+    duration: BENCH_DURATION,
+    min_requests_required: BENCH_MIN_REQUESTS,
     total_requests: totalRequests,
-    min_requests_met: totalRequests >= K6_MIN_REQUESTS,
+    min_requests_met: totalRequests >= BENCH_MIN_REQUESTS,
     error_rate: errorRate,
     operations: ops,
   };
@@ -209,8 +209,8 @@ export function handleSummary(data) {
   const fmt = (n) => Number(n || 0).toFixed(2);
   const textReport = [
     '',
-    `=== Chirp k6 Summary (CANARY_MODE=${CANARY_MODE}, rate=${K6_RATE} rps) ===`,
-    `Total measured requests : ${totalRequests} (min required: ${K6_MIN_REQUESTS}, met: ${summary.min_requests_met})`,
+    `=== Chirp k6 Summary (CANARY_MODE=${CANARY_MODE}, rate=${BENCH_RATE} rps) ===`,
+    `Total measured requests : ${totalRequests} (min required: ${BENCH_MIN_REQUESTS}, met: ${summary.min_requests_met})`,
     `Overall error rate      : ${(errorRate * 100).toFixed(3)}%`,
     `  timeline : n=${ops.timeline.count} err=${(ops.timeline.error_rate * 100).toFixed(2)}% avg=${fmt(ops.timeline.avg)}ms p95=${fmt(ops.timeline.p95)}ms p99=${fmt(ops.timeline.p99)}ms`,
     `  search   : n=${ops.search.count} err=${(ops.search.error_rate * 100).toFixed(2)}% avg=${fmt(ops.search.avg)}ms p95=${fmt(ops.search.p95)}ms p99=${fmt(ops.search.p99)}ms`,

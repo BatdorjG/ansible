@@ -1,0 +1,105 @@
+---
+- name: Run k6 {{ benchmark_role }} benchmark (CANARY_MODE={{ benchmark_canary_mode }})
+  ansible.builtin.command:
+    argv:
+      - k6
+      - run
+      - "{{ project_root }}/loadtest/chirp_load.js"
+    chdir: "{{ project_root }}"
+  environment:
+    TARGET_URL: "http://127.0.0.1:{{ nginx_port }}"
+    CANARY_MODE: "{{ benchmark_canary_mode }}"
+    BENCH_RATE: "{{ k6_rate | string }}"
+    BENCH_VUS: "{{ k6_vus | string }}"
+    BENCH_WARMUP: "{{ k6_warmup }}"
+    BENCH_MEASURE_START: "{{ k6_measure_start | default('6s') }}"
+    BENCH_DURATION: "{{ k6_duration }}"
+    BENCH_RAMPDOWN: "{{ k6_rampdown }}"
+    BENCH_MIN_REQUESTS: "{{ k6_min_requests | string }}"
+    SUMMARY_OUT: "{{ benchmark_output_file }}"
+  become: false
+  register: _k6_run
+  failed_when: false
+  changed_when: true
+
+- name: Clean up benchmark usr_ tweets after {{ benchmark_role }} run
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - exec
+      - -T
+      - postgres
+      - psql
+      - -v
+      - ON_ERROR_STOP=1
+      - -U
+      - "{{ postgres_user }}"
+      - -d
+      - "{{ postgres_db }}"
+      - -c
+      - "DELETE FROM tweets WHERE id LIKE 'usr\\_%' ESCAPE '\\';"
+    chdir: "{{ project_root }}"
+  become: false
+  changed_when: true
+
+- name: Abort as INVALID if k6 {{ benchmark_role }} execution failed
+  when: _k6_run.rc != 0
+  block:
+    - name: Mark SLA result INVALID due to k6 failure
+      ansible.builtin.set_fact:
+        sla_result: "INVALID"
+        failure_reason: "k6 {{ benchmark_role }} benchmark failed with exit code {{ _k6_run.rc }}"
+
+    - name: Fail benchmark task to abort deployment
+      ansible.builtin.fail:
+        msg: "{{ failure_reason }}"
+
+- name: Check that {{ benchmark_role }} summary JSON was written
+  ansible.builtin.stat:
+    path: "{{ benchmark_output_file }}"
+  register: _bench_json_stat
+
+- name: Abort as INVALID if {{ benchmark_role }} summary JSON is missing
+  when: not _bench_json_stat.stat.exists
+  block:
+    - name: Mark SLA result INVALID due to missing summary JSON
+      ansible.builtin.set_fact:
+        sla_result: "INVALID"
+        failure_reason: "k6 {{ benchmark_role }} summary file missing: {{ benchmark_output_file }}"
+
+    - name: Fail benchmark task to abort deployment
+      ansible.builtin.fail:
+        msg: "{{ failure_reason }}"
+
+- name: Read {{ benchmark_role }} k6 summary JSON
+  ansible.builtin.slurp:
+    src: "{{ benchmark_output_file }}"
+  register: _bench_json_raw
+
+- name: Parse {{ benchmark_role }} metrics for Mission Control
+  ansible.builtin.set_fact:
+    _bench_parsed: "{{ _bench_json_raw.content | b64decode | from_json }}"
+
+- name: Display k6 stdout/stderr if measured requests fell below threshold
+  ansible.builtin.debug:
+    msg:
+      k6_rc: "{{ _k6_run.rc }}"
+      stdout: "{{ _k6_run.stdout_lines }}"
+      stderr: "{{ _k6_run.stderr_lines }}"
+  when: (_bench_parsed.total_requests | default(0) | int) < (k6_min_requests | int)
+
+- name: Store normalized {{ benchmark_role }} metrics payload
+  ansible.builtin.set_fact:
+    "{{ benchmark_metrics_var }}":
+      timeline_p95_ms: "{{ _bench_parsed.operations.timeline.p95 | default(0) | float | round(2) }}"
+      timeline_p99_ms: "{{ _bench_parsed.operations.timeline.p99 | default(0) | float | round(2) }}"
+      timeline_requests: "{{ _bench_parsed.operations.timeline.count | default(0) | int }}"
+      search_p95_ms: "{{ _bench_parsed.operations.search.p95 | default(0) | float | round(2) }}"
+      search_p99_ms: "{{ _bench_parsed.operations.search.p99 | default(0) | float | round(2) }}"
+      search_requests: "{{ _bench_parsed.operations.search.count | default(0) | int }}"
+      post_p95_ms: "{{ _bench_parsed.operations.post.p95 | default(0) | float | round(2) }}"
+      post_p99_ms: "{{ _bench_parsed.operations.post.p99 | default(0) | float | round(2) }}"
+      post_requests: "{{ _bench_parsed.operations.post.count | default(0) | int }}"
+      total_requests: "{{ _bench_parsed.total_requests | default(0) | int }}"
+      error_rate: "{{ _bench_parsed.error_rate | default(0) | float }}"

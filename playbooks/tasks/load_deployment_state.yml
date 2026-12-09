@@ -1,0 +1,42 @@
+---
+- name: Verify authoritative state file exists
+  ansible.builtin.stat:
+    path: "{{ deploy_state_file }}"
+  register: _state_stat
+  become: true
+
+- name: Assert state.json exists (run 00_bootstrap.yml first if missing)
+  ansible.builtin.assert:
+    that:
+      - _state_stat.stat.exists
+    fail_msg: "Authoritative state file {{ deploy_state_file }} not found. Run playbooks/00_bootstrap.yml first."
+
+- name: Read authoritative deployment state
+  ansible.builtin.slurp:
+    src: "{{ deploy_state_file }}"
+  register: _state_raw
+  become: true
+
+- name: Parse and derive active stable/canary slot facts
+  ansible.builtin.set_fact:
+    deployment_state: "{{ _state_raw.content | b64decode | from_json }}"
+
+- name: Set runtime slot, build, port, and weight facts
+  ansible.builtin.set_fact:
+    stable_slot: "{{ deployment_state.stable_slot }}"
+    stable_build: "{{ deployment_state.stable_build }}"
+    stable_app_mode: "{{ deployment_state.stable_app_mode }}"
+    canary_slot: "{{ deployment_state.canary_slot }}"
+    stable_port: "{{ chirp_a_port if deployment_state.stable_slot == 'chirp-a' else chirp_b_port }}"
+    canary_port: "{{ chirp_a_port if deployment_state.canary_slot == 'chirp-a' else chirp_b_port }}"
+    current_weights: "{{ deployment_state.weights }}"
+
+- name: Assert loaded deployment state is structurally valid
+  ansible.builtin.assert:
+    that:
+      - stable_slot in ['chirp-a', 'chirp-b']
+      - canary_slot in ['chirp-a', 'chirp-b']
+      - stable_slot != canary_slot
+      - stable_app_mode in ['v1', 'v2_buggy', 'v2_fast']
+      - "'chirp-a' in current_weights and 'chirp-b' in current_weights"
+    fail_msg: "Invalid deployment state in {{ deploy_state_file }}: {{ deployment_state }}"

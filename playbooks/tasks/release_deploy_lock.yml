@@ -1,0 +1,13 @@
+---
+- name: Release exclusive deployment lock held by this run
+  ansible.builtin.command:
+    argv:
+      - kill
+      - -TERM
+      - "{{ deploy_lock_pid }}"
+  when:
+    - deploy_lock_acquired | default(false) | bool
+    - (deploy_lock_pid | default('') | string | length) > 0
+  become: true
+  ignore_errors: true
+  changed_when: true

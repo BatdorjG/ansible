@@ -1,0 +1,63 @@
+---
+- name: Build authoritative state.json payload
+  ansible.builtin.set_fact:
+    _persist_payload: >-
+      {{
+        {
+          'stable_slot': persist_stable_slot,
+          'stable_build': persist_stable_build,
+          'stable_app_mode': persist_stable_app_mode,
+          'canary_slot': persist_canary_slot,
+          'canary_build': (
+            persist_canary_build
+            if (persist_canary_build is defined and persist_canary_build not in [None, '', 'None', 'null'])
+            else None
+          ),
+          'canary_app_mode': (
+            persist_canary_app_mode
+            if (persist_canary_app_mode is defined and persist_canary_app_mode not in [None, '', 'None', 'null'])
+            else None
+          ),
+          'weights': {
+            'chirp-a': (persist_weights['chirp-a'] | int),
+            'chirp-b': (persist_weights['chirp-b'] | int)
+          },
+          'last_deploy_id': (
+            persist_last_deploy_id
+            if (persist_last_deploy_id is defined and persist_last_deploy_id not in [None, '', 'None', 'null'])
+            else deploy_id
+          ),
+          'updated_at': lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ')
+        }
+      }}
+
+- name: Atomically persist state.json (write tmp, fsync, replace)
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import json, os, pwd, grp, sys
+
+        dest = sys.argv[1]
+        user = sys.argv[2]
+        group = sys.argv[3]
+        payload = json.loads(sys.argv[4])
+
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        tmp = dest + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.chmod(tmp, 0o640)
+        os.chown(tmp, pwd.getpwnam(user).pw_uid, grp.getgrnam(group).gr_gid)
+        os.replace(tmp, dest)
+      - "{{ deploy_state_file }}"
+      - "{{ chirp_service_user }}"
+      - "{{ chirp_service_group }}"
+      - "{{ _persist_payload | to_json }}"
+  become: true
+  changed_when: true

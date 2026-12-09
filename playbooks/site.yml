@@ -1,0 +1,744 @@
+---
+- name: Automated Canary Deployment State Machine (Chirp)
+  hosts: localhost
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../group_vars/all.yml
+    - ../group_vars/vault.yml
+
+  vars:
+    target_app_mode: "{{ app_mode | default('v2_fast') }}"
+    target_build: "{{ build | default(target_app_mode) }}"
+    obs_duration_sec: "{{ canary_observation_seconds | default(10) | int }}"
+    obs_max_5xx_rate: "{{ canary_observation_max_5xx_rate | default(0.01) | float }}"
+    deploy_lock_acquired: false
+    deploy_lock_pid: ""
+    probe_started: false
+    probe_pid: ""
+    traffic_shifted: false
+    sla_result: null
+    failure_reason: ""
+
+  tasks:
+    - name: Generate unique deploy_id and run directory path
+      ansible.builtin.set_fact:
+        deploy_id: "dep-{{ lookup('pipe', 'date -u +%Y%m%dT%H%M%SZ') }}-{{ 9999 | random(start=1000) }}"
+
+    - name: Set deployment run directory fact
+      ansible.builtin.set_fact:
+        deploy_run_dir: "{{ deploy_runs_dir }}/{{ deploy_id }}"
+
+    - name: Guarded canary deployment with exclusive lock and probe lifecycle
+      block:
+        # ------------------------------------------------------------------
+        # LOCK ACQUISITION (fails fast before touching state or traffic)
+        # ------------------------------------------------------------------
+        - name: Acquire exclusive deployment lock
+          ansible.builtin.include_tasks: tasks/acquire_deploy_lock.yml
+
+        # ------------------------------------------------------------------
+        # MAIN STATE MACHINE
+        # ------------------------------------------------------------------
+        - name: Execute canary deployment phases
+          block:
+            # 1. PREFLIGHT
+            - name: Load authoritative deployment state
+              ansible.builtin.include_tasks: tasks/load_deployment_state.yml
+
+            - name: Validate target_app_mode and secrets
+              ansible.builtin.assert:
+                that:
+                  - target_app_mode in ['v1', 'v2_buggy', 'v2_fast']
+                  - (vault_db_password | default('') | length) > 0
+                  - (vault_dashboard_token | default('') | length) > 0
+                fail_msg: "Preflight validation failed: check target_app_mode and Ansible Vault secrets."
+
+            - name: Ensure PostgreSQL container is healthy
+              ansible.builtin.command:
+                argv:
+                  - docker
+                  - compose
+                  - exec
+                  - -T
+                  - postgres
+                  - pg_isready
+                  - -U
+                  - "{{ postgres_user }}"
+                  - -d
+                  - "{{ postgres_db }}"
+                chdir: "{{ project_root }}"
+              changed_when: false
+
+            - name: Verify PostgreSQL max_connections budget covers both app slots
+              ansible.builtin.command:
+                argv:
+                  - docker
+                  - compose
+                  - exec
+                  - -T
+                  - postgres
+                  - psql
+                  - -tAc
+                  - "SHOW max_connections;"
+                  - -U
+                  - "{{ postgres_user }}"
+                  - -d
+                  - "{{ postgres_db }}"
+                chdir: "{{ project_root }}"
+              register: preflight_pg_max_conns
+              changed_when: false
+
+            - name: Assert PostgreSQL max_connections has headroom above both app pools
+              ansible.builtin.assert:
+                that:
+                  - (preflight_pg_max_conns.stdout | trim | int) >= (db_max_connections | int)
+                  - (preflight_pg_max_conns.stdout | trim | int) > ((app_max_open_conns | int) * 2)
+                fail_msg: >-
+                  Preflight DB budget check failed: max_connections={{ preflight_pg_max_conns.stdout | trim }}
+                  (required >= {{ db_max_connections }} and > {{ (app_max_open_conns | int) * 2 }}).
+
+            - name: Verify Nginx config is currently valid
+              ansible.builtin.command:
+                argv:
+                  - nginx
+                  - -t
+              become: true
+              changed_when: false
+
+            - name: Verify current stable slot health through Nginx
+              ansible.builtin.uri:
+                url: "http://127.0.0.1:{{ nginx_port }}/health"
+                method: GET
+                headers:
+                  X-Canary: never
+                status_code: 200
+                timeout: 5
+              register: preflight_stable_health
+
+            - name: Assert active stable slot matches authoritative state.json
+              ansible.builtin.assert:
+                that:
+                  - preflight_stable_health.x_deploy_slot | default('') == stable_slot
+                  - preflight_stable_health.x_app_version | default('') == stable_app_mode
+                fail_msg: >-
+                  Preflight mismatch: state.json expects stable={{ stable_slot }}/{{ stable_app_mode }},
+                  but Nginx returned {{ preflight_stable_health.x_deploy_slot | default('') }}/{{ preflight_stable_health.x_app_version | default('') }}.
+
+            - name: Create deployment run directory
+              ansible.builtin.file:
+                path: "{{ deploy_run_dir }}"
+                state: directory
+                owner: "{{ deploy_user }}"
+                group: "{{ chirp_service_group }}"
+                mode: "0755"
+              become: true
+
+            - name: Notify Mission Control — PREFLIGHT
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "PREFLIGHT"
+                notify_reason: "Preflight passed; deploying {{ target_build }} ({{ target_app_mode }}) to inactive slot {{ canary_slot }}"
+
+            - name: Start continuous zero-downtime availability probe (non-root)
+              ansible.builtin.shell: |
+                set -euo pipefail
+                TARGET_URL="http://127.0.0.1:{{ nginx_port }}" \
+                CANARY_MODE="auto" \
+                PROBE_RATE="{{ probe_rate | default(8) }}" \
+                PROBE_DURATION="{{ probe_duration | default('15m') }}" \
+                SUMMARY_OUT="{{ deploy_run_dir }}/k6_probe.json" \
+                nohup k6 run "{{ project_root }}/loadtest/availability_probe.js" \
+                  >"{{ deploy_run_dir }}/k6_probe.log" 2>&1 </dev/null &
+                echo $!
+              args:
+                chdir: "{{ project_root }}"
+                executable: /bin/bash
+              register: _probe_cmd
+              changed_when: true
+
+            - name: Record running availability probe PID
+              ansible.builtin.set_fact:
+                probe_started: true
+                probe_pid: "{{ _probe_cmd.stdout | trim }}"
+
+            # 2. CANARY_DEPLOY (inactive slot only — never touches stable slot)
+            - name: Notify Mission Control — CANARY_DEPLOY
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "CANARY_DEPLOY"
+                notify_reason: "Deploying {{ target_build }} ({{ target_app_mode }}) to inactive slot {{ canary_slot }}"
+
+            - name: Deploy target build to inactive slot {{ canary_slot }}
+              ansible.builtin.include_role:
+                name: app_deploy
+              vars:
+                target_slot: "{{ canary_slot }}"
+                target_port: "{{ canary_port }}"
+
+            # 3. CANARY_HEALTH_CHECK
+            - name: Notify Mission Control — CANARY_HEALTH_CHECK
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "CANARY_HEALTH_CHECK"
+                notify_reason: "Verifying canary health and identity headers via Nginx X-Canary: always"
+
+            - name: Verify canary health and headers through Nginx (X-Canary always)
+              ansible.builtin.uri:
+                url: "http://127.0.0.1:{{ nginx_port }}/health"
+                method: GET
+                headers:
+                  X-Canary: always
+                status_code: 200
+                timeout: 5
+              register: canary_health_check
+              until:
+                - canary_health_check.status == 200
+                - canary_health_check.x_deploy_slot | default('') == canary_slot
+                - canary_health_check.x_app_version | default('') == target_app_mode
+              retries: 10
+              delay: 1
+
+            # 4. BASELINE_WARMUP & CANARY_WARMUP
+            - name: Notify Mission Control — BASELINE_WARMUP
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "BASELINE_WARMUP"
+                notify_slot: "{{ stable_slot }}"
+                notify_build: "{{ stable_build }}"
+                notify_app_mode: "{{ stable_app_mode }}"
+                notify_reason: "Warming stable slot {{ stable_slot }} and PostgreSQL buffers"
+
+            - name: Warm stable path via Nginx (X-Canary never)
+              ansible.builtin.shell: |
+                set -euo pipefail
+                for i in $(seq 1 20); do
+                  curl -fsS -H "X-Canary: never" "http://127.0.0.1:{{ nginx_port }}/api/timeline?limit=20" >/dev/null
+                done
+              args:
+                executable: /bin/bash
+              changed_when: false
+
+            - name: Notify Mission Control — CANARY_WARMUP
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "CANARY_WARMUP"
+                notify_reason: "Warming canary slot {{ canary_slot }} ({{ target_app_mode }})"
+
+            - name: Warm canary path via Nginx (X-Canary always)
+              ansible.builtin.shell: |
+                set -euo pipefail
+                for i in $(seq 1 20); do
+                  curl -fsS -H "X-Canary: always" "http://127.0.0.1:{{ nginx_port }}/api/timeline?limit=20" >/dev/null
+                done
+              args:
+                executable: /bin/bash
+              changed_when: false
+
+            # 5. BASELINE_BENCHMARK
+            - name: Notify Mission Control — BASELINE_BENCHMARK (starting)
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "BASELINE_BENCHMARK"
+                notify_slot: "{{ stable_slot }}"
+                notify_build: "{{ stable_build }}"
+                notify_app_mode: "{{ stable_app_mode }}"
+                notify_reason: "Running k6 baseline benchmark against stable slot {{ stable_slot }}"
+
+            - name: Run baseline benchmark (CANARY_MODE=never)
+              ansible.builtin.include_tasks: tasks/run_benchmark.yml
+              vars:
+                benchmark_role: "baseline"
+                benchmark_canary_mode: "never"
+                benchmark_output_file: "{{ deploy_run_dir }}/k6_baseline.json"
+                benchmark_metrics_var: "baseline_metrics_payload"
+
+            - name: Notify Mission Control — BASELINE_BENCHMARK (results)
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "BASELINE_BENCHMARK"
+                notify_slot: "{{ stable_slot }}"
+                notify_build: "{{ stable_build }}"
+                notify_app_mode: "{{ stable_app_mode }}"
+                notify_metrics: "{{ baseline_metrics_payload }}"
+                notify_reason: "Baseline benchmark complete ({{ baseline_metrics_payload.total_requests }} requests)"
+
+            # 6. CANARY_BENCHMARK
+            - name: Notify Mission Control — CANARY_BENCHMARK (starting)
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "CANARY_BENCHMARK"
+                notify_reason: "Running isolated k6 canary benchmark against {{ canary_slot }} ({{ target_app_mode }})"
+
+            - name: Run canary benchmark (CANARY_MODE=always)
+              ansible.builtin.include_tasks: tasks/run_benchmark.yml
+              vars:
+                benchmark_role: "canary"
+                benchmark_canary_mode: "always"
+                benchmark_output_file: "{{ deploy_run_dir }}/k6_canary.json"
+                benchmark_metrics_var: "canary_metrics_payload"
+
+            - name: Notify Mission Control — CANARY_BENCHMARK (results)
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "CANARY_BENCHMARK"
+                notify_metrics: "{{ canary_metrics_payload }}"
+                notify_reason: "Canary benchmark complete ({{ canary_metrics_payload.total_requests }} requests)"
+
+            # 7. SLA_EVALUATION
+            - name: Evaluate SLA against baseline and canary results
+              ansible.builtin.include_tasks: tasks/evaluate_sla.yml
+
+            - name: Notify Mission Control — SLA_EVALUATION
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "SLA_EVALUATION"
+                notify_metrics: "{{ canary_metrics_payload }}"
+                notify_sla_result: "{{ sla_result }}"
+                notify_sla_thresholds: "{{ sla }}"
+                notify_reason: "{{ sla_reason }}"
+
+            - name: Halt if SLA evaluation did not PASS
+              when: sla_result != 'PASS'
+              block:
+                - name: Record SLA failure reason
+                  ansible.builtin.set_fact:
+                    failure_reason: "SLA {{ sla_result }}: {{ sla_reason }}"
+
+                - name: Trigger abort (INVALID) or rollback (FAIL)
+                  ansible.builtin.fail:
+                    msg: "{{ failure_reason }}"
+
+            # 8. CANARY_OBSERVATION (90/10 organic shift + Nginx log inspection)
+            - name: Compute 90/10 canary observation weights
+              ansible.builtin.set_fact:
+                obs_weights:
+                  chirp-a: "{{ stable_weight | int if stable_slot == 'chirp-a' else canary_weight | int }}"
+                  chirp-b: "{{ stable_weight | int if stable_slot == 'chirp-b' else canary_weight | int }}"
+                traffic_shifted: true
+
+            - name: Shift Nginx traffic to {{ stable_weight }}/{{ canary_weight }} for canary observation
+              ansible.builtin.include_tasks: tasks/set_nginx_weights.yml
+              vars:
+                target_nginx_stable_slot: "{{ stable_slot }}"
+                target_nginx_canary_slot: "{{ canary_slot }}"
+                target_nginx_weights: "{{ obs_weights }}"
+                verify_expected_app_mode: "{{ stable_app_mode }}"
+
+            - name: Persist 90/10 traffic weights to state.json
+              ansible.builtin.include_tasks: tasks/persist_deployment_state.yml
+              vars:
+                persist_stable_slot: "{{ stable_slot }}"
+                persist_stable_build: "{{ stable_build }}"
+                persist_stable_app_mode: "{{ stable_app_mode }}"
+                persist_canary_slot: "{{ canary_slot }}"
+                persist_canary_build: "{{ target_build }}"
+                persist_canary_app_mode: "{{ target_app_mode }}"
+                persist_weights: "{{ obs_weights }}"
+
+            - name: Record observation window start timestamp and log byte offset
+              ansible.builtin.command:
+                argv:
+                  - python3
+                  - -c
+                  - |
+                    import datetime, json, os, sys
+                    log_path = sys.argv[1]
+                    size = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+                    print(json.dumps({
+                        "obs_start": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        "log_offset": size,
+                    }))
+                  - "{{ nginx_access_log }}"
+              become: true
+              register: _obs_marker_cmd
+              changed_when: false
+
+            - name: Save observation window start markers
+              ansible.builtin.set_fact:
+                obs_start_ts: "{{ (_obs_marker_cmd.stdout | from_json).obs_start }}"
+                obs_log_offset: "{{ (_obs_marker_cmd.stdout | from_json).log_offset | int }}"
+
+            - name: Notify Mission Control — CANARY_OBSERVATION
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "CANARY_OBSERVATION"
+                notify_weights: "{{ obs_weights }}"
+                notify_sla_result: "{{ sla_result }}"
+                notify_reason: "Observing {{ canary_weight }}% organic canary traffic for {{ obs_duration_sec }}s"
+
+            - name: Generate light organic observation traffic and wait {{ obs_duration_sec }}s
+              ansible.builtin.command:
+                argv:
+                  - python3
+                  - -c
+                  - |
+                    import time, urllib.request, sys
+                    url = sys.argv[1]
+                    duration = int(sys.argv[2])
+                    end = time.monotonic() + duration
+                    while time.monotonic() < end:
+                        req = urllib.request.Request(url, headers={"X-Canary": "auto"})
+                        try:
+                            with urllib.request.urlopen(req, timeout=3) as resp:
+                                resp.read()
+                        except Exception:
+                            pass
+                        time.sleep(0.1)
+                  - "http://127.0.0.1:{{ nginx_port }}/api/timeline?limit=20"
+                  - "{{ obs_duration_sec | string }}"
+              changed_when: false
+
+            - name: Parse Nginx access log for canary-specific 5xx and connection failures
+              ansible.builtin.command:
+                argv:
+                  - python3
+                  - -c
+                  - |
+                    import datetime, json, os, re, sys
+
+                    log_path = sys.argv[1]
+                    offset = int(sys.argv[2])
+                    obs_start = datetime.datetime.fromisoformat(sys.argv[3])
+                    canary_upstream = f"127.0.0.1:{sys.argv[4]}"
+                    max_5xx_rate = float(sys.argv[5])
+
+                    ts_re = re.compile(r"\[([^\]]+)\]")
+                    kv_re = re.compile(r"\b(status|upstream|upstream_status)=([^\s]+)")
+
+                    total_canary = 0
+                    canary_errors = 0
+
+                    if os.path.exists(log_path):
+                        size = os.path.getsize(log_path)
+                        start_pos = offset if size >= offset else 0
+                        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                            f.seek(start_pos)
+                            for line in f:
+                                m_ts = ts_re.search(line)
+                                if m_ts:
+                                    try:
+                                        ts = datetime.datetime.fromisoformat(m_ts.group(1))
+                                        if ts.tzinfo is None:
+                                            ts = ts.replace(tzinfo=datetime.timezone.utc)
+                                        if ts < obs_start:
+                                            continue
+                                    except ValueError:
+                                        pass
+                                fields = dict(kv_re.findall(line))
+                                upstream = fields.get("upstream", "")
+                                if canary_upstream not in upstream:
+                                    continue
+                                total_canary += 1
+                                status = int(fields.get("status", "0")) if fields.get("status", "").isdigit() else 500
+                                up_status = fields.get("upstream_status", "-")
+                                if status >= 500 or up_status == "-" or (up_status.isdigit() and int(up_status) >= 500):
+                                    canary_errors += 1
+
+                    err_rate = (canary_errors / total_canary) if total_canary > 0 else 1.0
+                    passed = (total_canary > 0) and (err_rate <= max_5xx_rate)
+                    print(json.dumps({
+                        "total_canary_requests": total_canary,
+                        "canary_5xx_or_conn_errors": canary_errors,
+                        "canary_error_rate": err_rate,
+                        "passed": passed,
+                    }))
+                  - "{{ nginx_access_log }}"
+                  - "{{ obs_log_offset | string }}"
+                  - "{{ obs_start_ts }}"
+                  - "{{ canary_port | string }}"
+                  - "{{ obs_max_5xx_rate | string }}"
+              become: true
+              register: _obs_eval_cmd
+              changed_when: false
+
+            - name: Parse canary observation metrics
+              ansible.builtin.set_fact:
+                obs_result: "{{ _obs_eval_cmd.stdout | from_json }}"
+
+            - name: Assert canary observation gate passed
+              ansible.builtin.assert:
+                that:
+                  - obs_result.passed | bool
+                fail_msg: >-
+                  Canary observation gate failed: requests={{ obs_result.total_canary_requests }},
+                  5xx_or_conn_errors={{ obs_result.canary_5xx_or_conn_errors }},
+                  rate={{ obs_result.canary_error_rate }} (max={{ obs_max_5xx_rate }}).
+
+            # 9. PROMOTING (progressive ramp with benchmark + SLA gate at each step, then 0/100 cutover)
+            - name: Assert promotion_step is a positive integer
+              ansible.builtin.assert:
+                that:
+                  - (promotion_step | default(25) | int) > 0
+                fail_msg: "promotion_step must be greater than 0"
+
+            - name: Build progressive canary ramp weights up to 100%
+              ansible.builtin.set_fact:
+                promotion_ramp_steps: >-
+                  {{
+                    promotion_steps
+                    if (promotion_steps is defined and (promotion_steps | length) > 0)
+                    else (range((canary_weight | int) + (promotion_step | int), promotion_weight | int, promotion_step | int) | list)
+                  }}
+
+            - name: Ramp canary traffic step-by-step with benchmark and SLA re-evaluation
+              ansible.builtin.include_tasks: tasks/promote_step.yml
+              loop: "{{ promotion_ramp_steps }}"
+              loop_control:
+                loop_var: step_canary_weight
+                label: "canary={{ step_canary_weight }}%"
+
+            - name: Compute promoted slot weights (0/100)
+              ansible.builtin.set_fact:
+                promoted_weights:
+                  chirp-a: "{{ promotion_weight | int if canary_slot == 'chirp-a' else 0 }}"
+                  chirp-b: "{{ promotion_weight | int if canary_slot == 'chirp-b' else 0 }}"
+
+            - name: Notify Mission Control — PROMOTING
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "PROMOTING"
+                notify_weights: "{{ promoted_weights }}"
+                notify_sla_result: "{{ sla_result }}"
+                notify_reason: "Promoting {{ canary_slot }} ({{ target_build }}) to 100% traffic"
+
+            - name: Shift Nginx to 100% on newly promoted slot {{ canary_slot }}
+              ansible.builtin.include_tasks: tasks/set_nginx_weights.yml
+              vars:
+                target_nginx_stable_slot: "{{ canary_slot }}"
+                target_nginx_canary_slot: "{{ stable_slot }}"
+                target_nginx_weights: "{{ promoted_weights }}"
+                verify_expected_app_mode: "{{ target_app_mode }}"
+
+            - name: Atomically persist flipped stable-slot pointer in state.json
+              ansible.builtin.include_tasks: tasks/persist_deployment_state.yml
+              vars:
+                persist_stable_slot: "{{ canary_slot }}"
+                persist_stable_build: "{{ target_build }}"
+                persist_stable_app_mode: "{{ target_app_mode }}"
+                persist_canary_slot: "{{ stable_slot }}"
+                persist_canary_build: "{{ stable_build }}"
+                persist_canary_app_mode: "{{ stable_app_mode }}"
+                persist_weights: "{{ promoted_weights }}"
+
+            - name: Wait {{ nginx_keepalive_timeout }}s for old stable slot keepalive draining
+              ansible.builtin.pause:
+                seconds: "{{ nginx_keepalive_timeout | int }}"
+
+            # 10. PROMOTED
+            - name: Notify Mission Control — PROMOTED
+              ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+              vars:
+                notify_phase: "PROMOTED"
+                notify_weights: "{{ promoted_weights }}"
+                notify_sla_result: "{{ sla_result }}"
+                notify_metrics: "{{ canary_metrics_payload }}"
+                notify_reason: "Promotion complete: {{ canary_slot }} ({{ target_build }}) is now the active stable slot"
+
+          # ------------------------------------------------------------------
+          # RESCUE: ABORTED vs ROLLING_BACK -> ROLLED_BACK / FAILED
+          # ------------------------------------------------------------------
+          rescue:
+            - name: Determine whether rollback recovery is required
+              ansible.builtin.set_fact:
+                _needs_rollback: "{{ (traffic_shifted | bool) or ((sla_result | default('')) == 'FAIL') }}"
+                _rescue_reason: >-
+                  {{
+                    failure_reason
+                    if (failure_reason | length > 0)
+                    else (ansible_failed_result.msg | default('Deployment task failed'))
+                  }}
+
+            # Branch A: Failure before any traffic shift and not a valid SLA FAIL -> ABORTED
+            - name: Handle pre-traffic-shift abort (ABORTED)
+              when: not (_needs_rollback | bool)
+              block:
+                - name: Notify Mission Control — ABORTED
+                  ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+                  vars:
+                    notify_phase: "ABORTED"
+                    notify_sla_result: "{{ sla_result | default(None) }}"
+                    notify_reason: "Aborted without shifting stable traffic: {{ _rescue_reason }}"
+
+                - name: Fail play to report aborted deployment
+                  ansible.builtin.fail:
+                    msg: "Deployment ABORTED (stable traffic untouched): {{ _rescue_reason }}"
+
+            # Branch B: Rollback required — every recovery action runs independently
+            - name: Execute resilient rollback recovery (Section 9.5)
+              when: _needs_rollback | bool
+              block:
+                - name: Compute stable-only 100/0 recovery weights
+                  ansible.builtin.set_fact:
+                    recovery_weights:
+                      chirp-a: "{{ promotion_weight | int if stable_slot == 'chirp-a' else 0 }}"
+                      chirp-b: "{{ promotion_weight | int if stable_slot == 'chirp-b' else 0 }}"
+                    lb_stable_slot: "{{ stable_slot }}"
+                    lb_canary_slot: "{{ canary_slot }}"
+                    lb_chirp_a_weight: "{{ promotion_weight | int if stable_slot == 'chirp-a' else 0 }}"
+                    lb_chirp_b_weight: "{{ promotion_weight | int if stable_slot == 'chirp-b' else 0 }}"
+
+                - name: Notify Mission Control — ROLLING_BACK
+                  ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+                  vars:
+                    notify_phase: "ROLLING_BACK"
+                    notify_weights: "{{ recovery_weights }}"
+                    notify_sla_result: "{{ sla_result | default(None) }}"
+                    notify_reason: "Rolling back to {{ stable_slot }} ({{ stable_build }}): {{ _rescue_reason }}"
+
+                # 1. Attempt to render stable-only Nginx config
+                - name: "[Recovery 1/5] Attempt to render stable-only Nginx configuration"
+                  ansible.builtin.template:
+                    src: "{{ project_root }}/roles/load_balancer/templates/chirp.conf.j2"
+                    dest: /etc/nginx/conf.d/chirp.conf
+                    owner: root
+                    group: root
+                    mode: "0644"
+                  become: true
+                  ignore_errors: true
+                  register: rec_render
+
+                # 2. Attempt nginx -t
+                - name: "[Recovery 2/5] Attempt nginx -t validation"
+                  ansible.builtin.command:
+                    argv:
+                      - nginx
+                      - -t
+                  become: true
+                  ignore_errors: true
+                  register: rec_nginx_test
+                  changed_when: false
+
+                # 3. Attempt graceful Nginx reload
+                - name: "[Recovery 3/5] Attempt graceful Nginx reload"
+                  ansible.builtin.systemd_service:
+                    name: nginx.service
+                    state: reloaded
+                  become: true
+                  ignore_errors: true
+                  register: rec_nginx_reload
+
+                # 4. Verify stable slot health and routing
+                - name: "[Recovery 4/5] Verify stable slot health and routing headers"
+                  ansible.builtin.uri:
+                    url: "http://127.0.0.1:{{ nginx_port }}/health"
+                    method: GET
+                    headers:
+                      X-Canary: auto
+                    status_code: 200
+                    timeout: 5
+                  ignore_errors: true
+                  register: rec_stable_health
+
+                # 5. Persist resulting traffic state
+                - name: "[Recovery 5/5] Persist restored stable-only state to state.json"
+                  ansible.builtin.include_tasks: 
+                    file: tasks/persist_deployment_state.yml
+                    apply: 
+                      ignore_errors: true
+                  vars:
+                    persist_stable_slot: "{{ stable_slot }}"
+                    persist_stable_build: "{{ stable_build }}"
+                    persist_stable_app_mode: "{{ stable_app_mode }}"
+                    persist_canary_slot: "{{ canary_slot }}"
+                    persist_canary_build: null
+                    persist_canary_app_mode: null
+                    persist_weights: "{{ recovery_weights }}"
+                  ignore_errors: true
+                  register: rec_persist
+
+                - name: Evaluate overall recovery status
+                  ansible.builtin.set_fact:
+                    recovery_succeeded: >-
+                      {{
+                        (rec_render is succeeded)
+                        and ((rec_nginx_test.rc | default(1)) == 0)
+                        and (rec_nginx_reload is succeeded)
+                        and ((rec_stable_health.status | default(0)) == 200)
+                        and ((rec_stable_health.x_deploy_slot | default('')) == stable_slot)
+                        and ((rec_stable_health.x_app_version | default('')) == stable_app_mode)
+                      }}
+
+                - name: Notify Mission Control — ROLLED_BACK
+                  ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+                  when: recovery_succeeded | bool
+                  vars:
+                    notify_phase: "ROLLED_BACK"
+                    notify_slot: "{{ stable_slot }}"
+                    notify_build: "{{ stable_build }}"
+                    notify_app_mode: "{{ stable_app_mode }}"
+                    notify_weights: "{{ recovery_weights }}"
+                    notify_sla_result: "{{ sla_result | default(None) }}"
+                    notify_reason: "Rollback verified on {{ stable_slot }} ({{ stable_build }}): {{ _rescue_reason }}"
+
+                - name: Notify Mission Control — FAILED (recovery did not fully succeed)
+                  ansible.builtin.include_tasks: tasks/notify_dashboard.yml
+                  when: not (recovery_succeeded | bool)
+                  vars:
+                    notify_phase: "FAILED"
+                    notify_weights: "{{ recovery_weights }}"
+                    notify_sla_result: "{{ sla_result | default(None) }}"
+                    notify_reason: "CRITICAL: Rollback recovery failed after: {{ _rescue_reason }}"
+
+                - name: Assert traffic restoration and stable health verification both succeeded
+                  ansible.builtin.assert:
+                    that:
+                      - recovery_succeeded | bool
+                    success_msg: "Rollback to {{ stable_slot }} ({{ stable_build }}) verified cleanly (ROLLED_BACK)."
+                    fail_msg: >-
+                      CRITICAL RECOVERY FAILURE (FAILED): render={{ rec_render is succeeded }},
+                      nginx_t={{ (rec_nginx_test.rc | default(1)) == 0 }},
+                      reload={{ rec_nginx_reload is succeeded }},
+                      health_status={{ rec_stable_health.status | default('err') }},
+                      health_slot={{ rec_stable_health.x_deploy_slot | default('') }}.
+
+      # ------------------------------------------------------------------
+      # ALWAYS: Stop availability probe & release deployment lock
+      # ------------------------------------------------------------------
+      always:
+        - name: Stop continuous availability probe cleanly so k6_probe.json is flushed
+          when:
+            - probe_started | default(false) | bool
+            - (probe_pid | default('') | string | length) > 0
+          ansible.builtin.shell: |
+            set +e
+            if kill -0 "{{ probe_pid }}" 2>/dev/null; then
+              kill -INT "{{ probe_pid }}" 2>/dev/null || true
+              for _ in $(seq 1 20); do
+                kill -0 "{{ probe_pid }}" 2>/dev/null || break
+                sleep 0.5
+              done
+              kill -0 "{{ probe_pid }}" 2>/dev/null && kill -TERM "{{ probe_pid }}" 2>/dev/null || true
+            fi
+          args:
+            executable: /bin/bash
+          become: false
+          ignore_errors: true
+          changed_when: true
+
+        - name: Display zero-downtime availability probe summary if written
+          when: probe_started | default(false) | bool
+          ansible.builtin.command:
+            argv:
+              - cat
+              - "{{ deploy_run_dir }}/k6_probe.json"
+          become: false
+          register: _probe_summary
+          ignore_errors: true
+          changed_when: false
+
+        - name: Print availability probe result
+          when:
+            - probe_started | default(false) | bool
+            - (_probe_summary.rc | default(1)) == 0
+          vars:
+            _probe: "{{ _probe_summary.stdout | from_json }}"
+          ansible.builtin.debug:
+            msg: >-
+              ZERO-DOWNTIME PROBE: {{ 'PASS' if (_probe.zero_downtime_passed | default(false) | bool) else 'FAIL' }}
+              (total={{ _probe.total_requests | default(0) }},
+              non_2xx={{ _probe.non_2xx_responses | default(0) }},
+              conn_errors={{ _probe.connection_errors | default(0) }})
+
+        - name: Release exclusive deployment lock
+          ansible.builtin.include_tasks: tasks/release_deploy_lock.yml

@@ -1,0 +1,44 @@
+---
+- name: Build Mission Control event payload
+  ansible.builtin.set_fact:
+    _mc_event_payload: >-
+      {{
+        {
+          'deploy_id': deploy_id,
+          'timestamp': lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ'),
+          'phase': notify_phase,
+          'slot': notify_slot | default(canary_slot | default('')),
+          'build': notify_build | default(target_build | default('')),
+          'app_mode': notify_app_mode | default(target_app_mode | default('')),
+          'weights': notify_weights | default(current_weights | default({})),
+          'sla_result': (
+            notify_sla_result
+            if (notify_sla_result is defined and notify_sla_result in ['PASS', 'FAIL', 'INVALID'])
+            else None
+          ),
+          'reason': notify_reason | default('')
+        }
+        | combine({'metrics': notify_metrics} if (notify_metrics is defined and notify_metrics is not none) else {})
+        | combine({'sla_thresholds': notify_sla_thresholds} if (notify_sla_thresholds is defined and notify_sla_thresholds is not none) else {})
+      }}
+- name: Send deployment event to Mission Control (best-effort)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ mission_control_port }}/api/event"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ vault_dashboard_token }}"
+      Content-Type: "application/json"
+    body: "{{ _mc_event_payload | to_json }}"
+    body_format: json
+    status_code: [200, 201]
+    timeout: 3
+  register: _mc_notify_res
+  failed_when: false
+  no_log: true
+
+- name: Log warning if Mission Control notification failed
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: Mission Control notification failed for phase={{ notify_phase }}
+      (status={{ _mc_notify_res.status | default('unreachable') }}); continuing deployment.
+  when: (_mc_notify_res.status | default(0) | int) not in [200, 201]

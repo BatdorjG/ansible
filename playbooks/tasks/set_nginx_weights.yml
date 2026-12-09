@@ -1,0 +1,91 @@
+---
+- name: Set Nginx weight template variables
+  ansible.builtin.set_fact:
+    lb_stable_slot: "{{ target_nginx_stable_slot }}"
+    lb_canary_slot: "{{ target_nginx_canary_slot }}"
+    lb_chirp_a_weight: "{{ target_nginx_weights['chirp-a'] | int }}"
+    lb_chirp_b_weight: "{{ target_nginx_weights['chirp-b'] | int }}"
+
+- name: Assert requested Nginx weights are valid
+  ansible.builtin.assert:
+    that:
+      - lb_stable_slot in ['chirp-a', 'chirp-b']
+      - lb_canary_slot in ['chirp-a', 'chirp-b']
+      - lb_stable_slot != lb_canary_slot
+      - (lb_chirp_a_weight | int) >= 0
+      - (lb_chirp_b_weight | int) >= 0
+      - ((lb_chirp_a_weight | int) + (lb_chirp_b_weight | int)) > 0
+    fail_msg: "Invalid Nginx weights: {{ target_nginx_weights }}"
+
+- name: Render, validate, and gracefully reload Nginx
+  block:
+    - name: Back up current known-good chirp.conf
+      ansible.builtin.copy:
+        src: /etc/nginx/conf.d/chirp.conf
+        dest: /tmp/chirp.conf.deploy.bak
+        remote_src: true
+        mode: "0644"
+      become: true
+      changed_when: false
+
+    - name: Render /etc/nginx/conf.d/chirp.conf with updated weights
+      ansible.builtin.template:
+        src: "{{ project_root }}/roles/load_balancer/templates/chirp.conf.j2"
+        dest: /etc/nginx/conf.d/chirp.conf
+        owner: root
+        group: root
+        mode: "0644"
+      become: true
+
+    - name: Validate Nginx configuration with nginx -t
+      ansible.builtin.command:
+        argv:
+          - nginx
+          - -t
+      become: true
+      changed_when: false
+
+    - name: Gracefully reload Nginx
+      ansible.builtin.systemd_service:
+        name: nginx.service
+        state: reloaded
+      become: true
+  rescue:
+    - name: Restore previous known-good chirp.conf after validation/reload error
+      ansible.builtin.copy:
+        src: /tmp/chirp.conf.deploy.bak
+        dest: /etc/nginx/conf.d/chirp.conf
+        remote_src: true
+        mode: "0644"
+      become: true
+      ignore_errors: true
+
+    - name: Fail deployment step because Nginx update failed
+      ansible.builtin.fail:
+        msg: "Nginx configuration update failed; previous known-good configuration restored."
+  always:
+    - name: Remove temporary Nginx backup file
+      ansible.builtin.file:
+        path: /tmp/chirp.conf.deploy.bak
+        state: absent
+      become: true
+      changed_when: false
+
+- name: Verify Nginx routes X-Canary never to expected stable slot
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ nginx_port }}/health"
+    method: GET
+    headers:
+      X-Canary: never
+    status_code: 200
+    timeout: 5
+  register: _nginx_weight_verify
+
+- name: Assert Nginx routing headers match target stable slot
+  ansible.builtin.assert:
+    that:
+      - _nginx_weight_verify.x_deploy_slot | default('') == lb_stable_slot
+      - verify_expected_app_mode is not defined or (_nginx_weight_verify.x_app_version | default('') == verify_expected_app_mode)
+    fail_msg: >-
+      Nginx routing verification failed: got slot={{ _nginx_weight_verify.x_deploy_slot | default('') }},
+      version={{ _nginx_weight_verify.x_app_version | default('') }}.
