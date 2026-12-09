@@ -29,12 +29,20 @@ func TestPostEventAuthAndValidation(t *testing.T) {
 	validPayload := `{
 		"deploy_id": "dep-001",
 		"timestamp": "2026-12-08T14:00:00Z",
-		"phase": "CANARY_BENCHMARK",
+		"phase": "SLA_EVALUATION",
 		"slot": "chirp-b",
 		"build": "v2_fast",
 		"weights": {"chirp-a": 90, "chirp-b": 10},
 		"metrics": {"timeline_p95_ms": 1.2, "timeline_p99_ms": 2.4, "timeline_requests": 1800, "error_rate": 0.0},
 		"sla_result": "PASS",
+		"sla_thresholds": {
+			"latency_regression_tolerance": 1.15,
+			"latency_absolute_floor_ms": 5,
+			"max_error_rate_increase": 0.005,
+			"minimum_total_requests": 1000,
+			"minimum_operation_requests": 100,
+			"evaluate_p1": false
+		},
 		"reason": "Canary met thresholds"
 	}`
 

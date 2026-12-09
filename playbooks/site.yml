@@ -630,25 +630,14 @@
                   ignore_errors: true
                   register: rec_stable_health
 
-                # 5. Persist resulting traffic state
-                - name: "[Recovery 5/5] Persist restored stable-only state to state.json"
-                  ansible.builtin.include_tasks: 
-                    file: tasks/persist_deployment_state.yml
-                    apply: 
-                      ignore_errors: true
-                  vars:
-                    persist_stable_slot: "{{ stable_slot }}"
-                    persist_stable_build: "{{ stable_build }}"
-                    persist_stable_app_mode: "{{ stable_app_mode }}"
-                    persist_canary_slot: "{{ canary_slot }}"
-                    persist_canary_build: null
-                    persist_canary_app_mode: null
-                    persist_weights: "{{ recovery_weights }}"
-                  ignore_errors: true
-                  register: rec_persist
-
-                - name: Evaluate overall recovery status
+                - name: Evaluate Nginx traffic restoration and overall recovery status
                   ansible.builtin.set_fact:
+                    recovery_traffic_restored: >-
+                      {{
+                        (rec_render is succeeded)
+                        and ((rec_nginx_test.rc | default(1)) == 0)
+                        and (rec_nginx_reload is succeeded)
+                      }}
                     recovery_succeeded: >-
                       {{
                         (rec_render is succeeded)
@@ -658,6 +647,23 @@
                         and ((rec_stable_health.x_deploy_slot | default('')) == stable_slot)
                         and ((rec_stable_health.x_app_version | default('')) == stable_app_mode)
                       }}
+
+                # 5. Persist resulting traffic state (reflect actual restored vs unrestored weights)
+                - name: "[Recovery 5/5] Persist resulting traffic state to state.json"
+                  ansible.builtin.include_tasks:
+                    file: tasks/persist_deployment_state.yml
+                    apply:
+                      ignore_errors: true
+                  vars:
+                    persist_stable_slot: "{{ stable_slot }}"
+                    persist_stable_build: "{{ stable_build }}"
+                    persist_stable_app_mode: "{{ stable_app_mode }}"
+                    persist_canary_slot: "{{ canary_slot }}"
+                    persist_canary_build: null
+                    persist_canary_app_mode: null
+                    persist_weights: "{{ recovery_weights if (recovery_traffic_restored | bool) else current_weights }}"
+                  ignore_errors: true
+                  register: rec_persist
 
                 - name: Notify Mission Control — ROLLED_BACK
                   ansible.builtin.include_tasks: tasks/notify_dashboard.yml

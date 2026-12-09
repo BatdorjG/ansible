@@ -55,12 +55,14 @@ k6_rampdown: 2s
 k6_min_requests: 1000
 
 # Calibrated SLA thresholds (from A/A calibration)
+# minimum_operation_requests=200 ensures p99 is only latency-gated when sample count is statistically meaningful
+# (in default 15s/160rps runs: timeline ~1800 and search ~480 are latency+error gated; post ~120 is error-rate gated & recorded).
 sla:
   latency_regression_tolerance: 1.15
   latency_absolute_floor_ms: 5
   max_error_rate_increase: 0.005
   minimum_total_requests: 1000
-  minimum_operation_requests: 100
+  minimum_operation_requests: 200
   evaluate_p1: false
  
 # Canary observation & continuous availability probe

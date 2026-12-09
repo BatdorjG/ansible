@@ -89,6 +89,16 @@
     - Reload systemd
     - Restart target chirp slot
 
+- name: Clear any prior systemd start-limit failure on {{ target_slot }}.service
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - reset-failed
+      - "{{ target_slot }}.service"
+  become: true
+  failed_when: false
+  changed_when: false
+
 - name: Ensure {{ target_slot }}.service is enabled and started
   ansible.builtin.systemd_service:
     name: "{{ target_slot }}.service"

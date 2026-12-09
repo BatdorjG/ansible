@@ -60,6 +60,7 @@ type SLAThresholds struct {
 	MaxErrorRateIncrease       float64 `json:"max_error_rate_increase,omitempty"`
 	MinimumTotalRequests       int     `json:"minimum_total_requests,omitempty"`
 	MinimumOperationRequests   int     `json:"minimum_operation_requests,omitempty"`
+	EvaluateP1                 bool    `json:"evaluate_p1,omitempty"`
 }
 
 type DeployEvent struct {

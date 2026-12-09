@@ -79,9 +79,17 @@
         for op in ("timeline", "search", "post"):
             b = base["operations"][op]
             c = can["operations"][op]
+
+            err_delta = float(c["error_rate"]) - float(b["error_rate"])
+            if err_delta > max_err_delta:
+                violations.append(f"{op}.error_rate delta {err_delta:.4f} > {max_err_delta:.4f}")
+
             gated = (op == "timeline") or (b["count"] >= min_op and c["count"] >= min_op)
             if not gated:
-                details.append(f"{op}: skipped gating (counts base={b['count']} can={c['count']} < {min_op})")
+                details.append(
+                    f"{op}: latency not gated (counts base={b['count']} can={c['count']} < {min_op}; "
+                    f"recorded p95={float(c['p95']):.2f}ms p99={float(c['p99']):.2f}ms)"
+                )
                 continue
 
             for pct in ("p95", "p99"):
@@ -93,10 +101,6 @@
                     violations.append(
                         f"{op}.{pct} regressed: canary={c_val:.2f}ms > allowed={allowed:.2f}ms (base={b_val:.2f}ms)"
                     )
-
-            err_delta = float(c["error_rate"]) - float(b["error_rate"])
-            if err_delta > max_err_delta:
-                violations.append(f"{op}.error_rate delta {err_delta:.4f} > {max_err_delta:.4f}")
 
         if violations:
             out("FAIL", "; ".join(violations), details)

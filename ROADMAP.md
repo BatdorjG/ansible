@@ -62,6 +62,6 @@
 - [x] Assemble `playbooks/site.yml` (`PREFLIGHT` -> `PROMOTED`, resilient `rescue` with `ROLLED_BACK` vs `FAILED`, `always` cleanup)
 
 ## Phase 8 — Full Validation Matrix & Documentation
-- [ ] Verify all 13 deployment test scenarios from `AGENT.md` Section 12.4
-- [ ] Verify continuous availability probe records 0 non-2xx and 0 connection errors
-- [ ] Write `README.md` (setup, env vars, Vault, A/A calibration, `BUGGY_PER_QUERY_DELAY` disclosure, workflows, demo)
+- [x] Verify all 13 deployment test scenarios from `AGENT.md` Section 12.4
+- [x] Verify continuous availability probe records 0 non-2xx and 0 connection errors
+- [x] Write `README.md` (setup, env vars, Vault, A/A calibration, `BUGGY_PER_QUERY_DELAY` disclosure, workflows, demo)
